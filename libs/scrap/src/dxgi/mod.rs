@@ -3,13 +3,19 @@ pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
 pub mod mag;
+pub mod wgc;
+pub mod wgc_ipc;
+
+pub fn run_wgc_helper(args: &[String]) -> i32 {
+    wgc_ipc::run_wgc_helper(args)
+}
 
 use winapi::{
     shared::{
         dxgi::*,
         dxgi1_2::*,
         dxgi1_6::*,
-        dxgiformat::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
+        dxgiformat::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
         dxgitype::*,
         minwindef::{DWORD, FALSE, TRUE, UINT},
         ntdef::LONG,
@@ -50,13 +56,40 @@ enum FrameState {
     Mapped,
 }
 
+enum ActiveWgc {
+    InProcess(wgc::WgcCapturer),
+    Ipc(wgc_ipc::WgcIpcCapturer),
+}
+
+impl ActiveWgc {
+    fn acquire_texture(
+        &mut self,
+        timeout_ms: UINT,
+    ) -> io::Result<(*mut ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
+        match self {
+            ActiveWgc::InProcess(c) => c.acquire_texture(timeout_ms),
+            ActiveWgc::Ipc(c) => c.acquire_texture(timeout_ms),
+        }
+    }
+
+    fn fallback_to_sdr(&mut self) -> io::Result<()> {
+        match self {
+            ActiveWgc::InProcess(c) => c.fallback_to_sdr(),
+            ActiveWgc::Ipc(c) => c.fallback_to_sdr(),
+        }
+    }
+}
+
 pub struct Capturer {
     device: ComPtr<ID3D11Device>,
     display: Display,
     context: ComPtr<ID3D11DeviceContext>,
     duplication: ComPtr<IDXGIOutputDuplication>,
+    wgc: Option<ActiveWgc>,
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
+    staging_texture: ComPtr<ID3D11Texture2D>,
+    staging_desc: Option<(u32, u32, DXGI_FORMAT)>,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
     height: usize,
@@ -72,34 +105,66 @@ pub struct Capturer {
 }
 
 impl Capturer {
+    unsafe fn create_d3d11_device(
+        adapter: *mut IDXGIAdapter1,
+        device: &mut *mut ID3D11Device,
+        context: &mut *mut ID3D11DeviceContext,
+    ) -> HRESULT {
+        // BGRA_SUPPORT is required by WGC/WinRT interop and Direct2D;
+        // VIDEO_SUPPORT avoids D3D11VA/NVENC/AMF failures on some drivers.
+        let flag_candidates = [
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            0,
+        ];
+        let mut last_hr = E_FAIL;
+        for flags in flag_candidates {
+            *device = ptr::null_mut();
+            *context = ptr::null_mut();
+            last_hr = D3D11CreateDevice(
+                adapter as *mut _,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                ptr::null_mut(), // No software rasterizer.
+                flags,
+                ptr::null_mut(), // Feature levels.
+                0,               // Feature levels' length.
+                D3D11_SDK_VERSION,
+                device,
+                ptr::null_mut(),
+                context,
+            );
+            if last_hr == S_OK && !(*device).is_null() && !(*context).is_null() {
+                return S_OK;
+            }
+        }
+        last_hr
+    }
+
     pub fn new(display: Display) -> io::Result<Capturer> {
         let mut device = ptr::null_mut();
         let mut context = ptr::null_mut();
         let mut duplication = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };
-        #[allow(invalid_value)]
-        let mut adapter_desc1 = unsafe { mem::MaybeUninit::uninit().assume_init() };
+        let mut wgc_capturer = None;
+        let mut desc: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };
+        let mut adapter_desc1: DXGI_ADAPTER_DESC1 = unsafe { mem::zeroed() };
         let mut gdi_capturer = None;
 
-        let mut res = if display.gdi {
+        let backend_pref = wgc::CaptureBackendPreference::from_env();
+        let force_gdi = display.gdi
+            || backend_pref == wgc::CaptureBackendPreference::Gdi
+            || (backend_pref == wgc::CaptureBackendPreference::Auto
+                && !crate::codec::enable_directx_capture());
+
+        let mut res = if force_gdi {
             wrap_hresult(1)
         } else {
             let res = wrap_hresult(unsafe {
-                D3D11CreateDevice(
-                    display.adapter.0 as *mut _,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    ptr::null_mut(), // No software rasterizer.
-                    0,               // No device flags.
-                    ptr::null_mut(), // Feature levels.
-                    0,               // Feature levels' length.
-                    D3D11_SDK_VERSION,
-                    &mut device,
-                    ptr::null_mut(),
-                    &mut context,
-                )
+                Self::create_d3d11_device(display.adapter.0, &mut device, &mut context)
             });
             if res.is_ok() {
+                unsafe {
+                    wgc::enable_multithread_protected(device);
+                }
                 wrap_hresult(unsafe { (*display.adapter.0).GetDesc1(&mut adapter_desc1) })
             } else {
                 res
@@ -115,48 +180,72 @@ impl Capturer {
                 res = Ok(());
             }
         } else {
-            res = wrap_hresult(unsafe {
-                let hres = Self::duplicate_output(&display, device.0, &mut duplication);
-                if hres != S_OK {
-                    gdi_capturer = display.create_gdi();
-                    println!("Fallback to GDI");
-                    if gdi_capturer.is_some() {
-                        S_OK
+            if backend_pref.should_try_wgc() {
+                let cap_w = display.width().max(0) as usize;
+                let cap_h = display.height().max(0) as usize;
+                match wgc::WgcCapturer::new(
+                    device.0,
+                    context.0,
+                    display.inner.0,
+                    display.hmonitor(),
+                    cap_w,
+                    cap_h,
+                ) {
+                    Ok(cap) => {
+                        wgc_capturer = Some(ActiveWgc::InProcess(cap));
+                    }
+                    Err(err) => {
+                        if wgc::is_default_interactive_desktop() {
+                            let disp_name = String::from_utf16_lossy(display.name());
+                            let luid = (
+                                adapter_desc1.AdapterLuid.LowPart,
+                                adapter_desc1.AdapterLuid.HighPart,
+                            );
+                            let allow_hdr =
+                                !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
+                            match wgc_ipc::WgcIpcCapturer::new(
+                                device.0,
+                                context.0,
+                                luid,
+                                &disp_name,
+                                cap_w as u32,
+                                cap_h as u32,
+                                allow_hdr,
+                            ) {
+                                Ok(ipc_cap) => {
+                                    wgc_capturer = Some(ActiveWgc::Ipc(ipc_cap));
+                                }
+                                Err(ipc_err) => {
+                                    hbb_common::log::info!(
+                                        "WGC capture unavailable (in-process: {err}; user-helper: {ipc_err}), falling back to DXGI/GDI"
+                                    );
+                                }
+                            }
+                        } else {
+                            hbb_common::log::info!(
+                                "WGC capture unavailable ({err}), falling back to DXGI/GDI"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if wgc_capturer.is_none() {
+                res = wrap_hresult(unsafe {
+                    let hres = Self::duplicate_output(&display, device.0, &mut duplication);
+                    if hres != S_OK {
+                        gdi_capturer = display.create_gdi();
+                        println!("Fallback to GDI");
+                        if gdi_capturer.is_some() {
+                            S_OK
+                        } else {
+                            hres
+                        }
                     } else {
                         hres
                     }
-                } else {
-                    hres
-                }
-
-                // NVFBC(NVIDIA Capture SDK) which xpra used already deprecated, https://developer.nvidia.com/capture-sdk
-
-                // also try high version DXGI for better performance, e.g.
-                // https://docs.microsoft.com/zh-cn/windows/win32/direct3ddxgi/dxgi-1-2-improvements
-                // dxgi-1-6 may too high, only support win10 (2018)
-                // https://docs.microsoft.com/zh-cn/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format
-                // DXGI_FORMAT_420_OPAQUE
-                // IDXGIOutputDuplication::GetFrameDirtyRects and IDXGIOutputDuplication::GetFrameMoveRects
-                // can help us update screen incrementally
-
-                /* // not supported on my PC, try in the future
-                use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
-
-                let format : Vec<DXGI_FORMAT> = vec![DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_420_OPAQUE];
-                (*display.inner).DuplicateOutput1(
-                    device as *mut _,
-                    0 as UINT,
-                    2 as UINT,
-                    format.as_ptr(),
-                    &mut duplication
-                )
-                */
-
-                // if above not work, I think below should not work either, try later
-                // https://developer.nvidia.com/capture-sdk deprecated
-                // examples using directx + nvideo sdk for GPU-accelerated video encoding/decoding
-                // https://github.com/NVIDIA/video-sdk-samples
-            });
+                });
+            }
         }
 
         res?;
@@ -172,12 +261,15 @@ impl Capturer {
             device,
             context,
             duplication: ComPtr(duplication),
+            wgc: wgc_capturer,
             fastlane: desc.DesktopImageInSystemMemory == TRUE
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
             surface: ComPtr(ptr::null_mut()),
+            staging_texture: ComPtr(ptr::null_mut()),
+            staging_desc: None,
             texture: ComPtr(ptr::null_mut()),
-            width: display.width() as usize,
-            height: display.height() as usize,
+            width: display.width().max(0) as usize,
+            height: display.height().max(0) as usize,
             display,
             rotated: Vec::new(),
             gdi_capturer,
@@ -255,17 +347,26 @@ impl Capturer {
         }
     }
 
-    // Drops the tone-map and re-duplicates the output the legacy way, so DXGI
-    // hands over clipped BGRA8 (the pre-HDR behaviour). If re-duplication fails,
-    // switch to GDI before returning. The caller sees WouldBlock and asks again.
+    // Drops the tone-map and re-duplicates the output the legacy way (or switches
+    // WGC back to BGRA8), so capture hands over clipped BGRA8 (the pre-HDR behaviour).
+    // If recovery fails, switch to GDI before returning. The caller sees WouldBlock and asks again.
     unsafe fn abandon_tonemap<T>(&mut self, err: io::Error) -> io::Result<T> {
         if hdr::is_permanent(&err) {
             hdr::UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        hbb_common::log::error!("HDR tone-map failed, re-duplicating without it: {err}");
+        hbb_common::log::error!("HDR tone-map failed, switching back to SDR: {err}");
         self.hdr = None;
         if let Err(release_err) = self.release_frame() {
-            hbb_common::log::warn!("DXGI frame cleanup failed while disabling HDR: {release_err}");
+            hbb_common::log::warn!("Frame cleanup failed while disabling HDR: {release_err}");
+        }
+        if let Some(wgc) = self.wgc.as_mut() {
+            if let Err(wgc_err) = wgc.fallback_to_sdr() {
+                if self.set_gdi() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(wgc_err);
+            }
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         self.duplication = ComPtr(ptr::null_mut());
         let mut duplication = ptr::null_mut();
@@ -414,7 +515,8 @@ impl Capturer {
             video_device,
             video_processor_enum,
             video_processor,
-            texture: (rotated_texture, false),
+            texture: rotated_texture,
+            texture_desc: None,
         }
     }
 
@@ -423,11 +525,25 @@ impl Capturer {
     }
 
     pub fn set_gdi(&mut self) -> bool {
-        self.gdi_capturer = self.display.create_gdi();
+        let gdi = self.display.create_gdi();
+        if gdi.is_some() {
+            let _ = self.release_frame();
+            self.hdr = None;
+            self.staging_texture = ComPtr(ptr::null_mut());
+            self.staging_desc = None;
+            self.surface = ComPtr(ptr::null_mut());
+            self.texture = ComPtr(ptr::null_mut());
+            self.duplication = ComPtr(ptr::null_mut());
+            self.wgc = None;
+            self.gdi_capturer = gdi;
+        }
         self.is_gdi()
     }
 
     pub fn cancel_gdi(&mut self) {
+        if self.duplication.is_null() && self.wgc.is_none() {
+            return;
+        }
         self.gdi_buffer = Vec::new();
         self.gdi_capturer.take();
     }
@@ -440,7 +556,13 @@ impl Capturer {
     /// Probe duplication access without copying or mapping desktop pixels.
     pub fn probe_frame(&mut self) -> io::Result<()> {
         const NO_WAIT: UINT = 0;
-        if self.is_gdi() || self.duplication.is_null() {
+        if self.is_gdi() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        if let Some(wgc) = self.wgc.as_mut() {
+            return wgc.acquire_texture(NO_WAIT).map(|_| ());
+        }
+        if self.duplication.is_null() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         // Release just before acquiring again to avoid redundant DXGI copies between polls.
@@ -484,17 +606,68 @@ impl Capturer {
         Ok((rect.pBits, rect.Pitch))
     }
 
+    unsafe fn copy_to_staging_surface(
+        &mut self,
+        source: *mut ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> io::Result<*mut IDXGISurface> {
+        let key = (desc.Width, desc.Height, desc.Format);
+        if self.staging_texture.is_null() || self.staging_desc != Some(key) {
+            let mut staging_desc = *desc;
+            staging_desc.Usage = D3D11_USAGE_STAGING;
+            staging_desc.BindFlags = 0;
+            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            staging_desc.MiscFlags = 0;
+
+            let mut readable: *mut ID3D11Texture2D = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(
+                &staging_desc,
+                ptr::null(),
+                &mut readable,
+            ))?;
+            if readable.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "CreateTexture2D returned null staging texture",
+                ));
+            }
+            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            self.staging_texture = ComPtr(readable);
+            self.staging_desc = Some(key);
+        }
+
+        (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);
+
+        let mut surface: *mut IDXGISurface = ptr::null_mut();
+        wrap_hresult((*self.staging_texture.0).QueryInterface(
+            &IID_IDXGISurface,
+            &mut surface as *mut *mut _ as *mut *mut _,
+        ))?;
+        if surface.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "QueryInterface(IDXGISurface) returned null",
+            ));
+        }
+        Ok(surface)
+    }
+
     // copy from GPU memory to system memory
     unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
         let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-        (*frame).QueryInterface(
+        wrap_hresult((*frame).QueryInterface(
             &IID_ID3D11Texture2D,
             &mut texture as *mut *mut _ as *mut *mut _,
-        );
+        ))?;
+        if texture.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "QueryInterface(ID3D11Texture2D) returned null",
+            ));
+        }
         let texture = ComPtr(texture);
 
-        #[allow(invalid_value)]
-        let mut texture_desc = mem::MaybeUninit::uninit().assume_init();
+        let mut texture_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
         (*texture.0).GetDesc(&mut texture_desc);
 
         let mut source = texture.0;
@@ -503,29 +676,7 @@ impl Capturer {
             (*source).GetDesc(&mut texture_desc);
         }
 
-        texture_desc.Usage = D3D11_USAGE_STAGING;
-        texture_desc.BindFlags = 0;
-        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texture_desc.MiscFlags = 0;
-
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
-        ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
-
-        let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
-        );
-
-        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
-
-        Ok(surface)
+        self.copy_to_staging_surface(source, &texture_desc)
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
@@ -561,6 +712,36 @@ impl Capturer {
                             return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
                         }
                     }
+                } else if self.wgc.is_some() {
+                    self.release_frame()?;
+                    let (src_tex, mut desc) = match self.wgc.as_mut() {
+                        Some(wgc) => wgc.acquire_texture(timeout)?,
+                        None => return Err(io::ErrorKind::AddrNotAvailable.into()),
+                    };
+                    let mut source = src_tex;
+                    if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        source = self.tonemap(src_tex, &desc)?;
+                        (*source).GetDesc(&mut desc);
+                    }
+                    if desc.Width as usize != self.width || desc.Height as usize != self.height {
+                        return Err(io::ErrorKind::ConnectionReset.into());
+                    }
+                    self.surface = ComPtr(self.copy_to_staging_surface(source, &desc)?);
+                    let mut rect: DXGI_MAPPED_RECT = mem::zeroed();
+                    wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
+                    self.frame_state = FrameState::Mapped;
+                    if rect.pBits.is_null()
+                        || rect.Pitch <= 0
+                        || (rect.Pitch as usize) < self.width * 4
+                    {
+                        let _ = self.release_frame();
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "Invalid mapped WGC staging surface",
+                        ));
+                    }
+                    // WGC already delivers desktop-oriented (upright) frames.
+                    slice::from_raw_parts(rect.pBits, rect.Pitch as usize * self.height)
                 } else {
                     self.release_frame()?;
                     let r = self.load_frame(timeout)?;
@@ -607,6 +788,27 @@ impl Capturer {
 
     fn get_texture(&mut self, timeout: UINT) -> io::Result<(*mut c_void, usize)> {
         unsafe {
+            if self.wgc.is_some() {
+                self.release_frame()?;
+                let (src_tex, mut desc) = match self.wgc.as_mut() {
+                    Some(wgc) => wgc.acquire_texture(timeout)?,
+                    None => return Err(io::ErrorKind::AddrNotAvailable.into()),
+                };
+                let delivered = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    let converted = self.tonemap(src_tex, &desc)?;
+                    (*converted).GetDesc(&mut desc);
+                    converted
+                } else {
+                    src_tex
+                };
+                if desc.Width as usize != self.width || desc.Height as usize != self.height {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                (*delivered).AddRef();
+                self.texture = ComPtr(delivered);
+                // WGC already delivers desktop-oriented frames; no extra rotation needed.
+                return Ok((self.texture.0 as *mut c_void, 0));
+            }
             if self.duplication.0.is_null() {
                 return Err(std::io::ErrorKind::AddrNotAvailable.into());
             }
@@ -624,10 +826,16 @@ impl Capturer {
             }
 
             let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-            (*frame.0).QueryInterface(
+            wrap_hresult((*frame.0).QueryInterface(
                 &IID_ID3D11Texture2D,
                 &mut texture as *mut *mut _ as *mut *mut _,
-            );
+            ))?;
+            if texture.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "QueryInterface(ID3D11Texture2D) returned null",
+                ));
+            }
             let texture = ComPtr(texture);
             self.texture = texture;
 
@@ -660,14 +868,30 @@ impl Capturer {
                     desc.Width = desc.Height;
                     desc.Height = tmp;
                 }
-                if !self.rotate.texture.1 {
-                    self.rotate.texture.1 = true;
+                let target_key = (desc.Width, desc.Height, desc.Format);
+                if self.rotate.texture.is_null() || self.rotate.texture_desc != Some(target_key) {
                     let mut rotated_texture: *mut ID3D11Texture2D = ptr::null_mut();
                     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-                    (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut rotated_texture);
-                    self.rotate.texture.0 = ComPtr(rotated_texture);
+                    let mut hr =
+                        (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut rotated_texture);
+                    if hr != S_OK || rotated_texture.is_null() {
+                        desc.MiscFlags = 0;
+                        rotated_texture = ptr::null_mut();
+                        hr = (*self.device.0).CreateTexture2D(
+                            &desc,
+                            ptr::null(),
+                            &mut rotated_texture,
+                        );
+                    }
+                    if hr == S_OK && !rotated_texture.is_null() {
+                        self.rotate.texture = ComPtr(rotated_texture);
+                        self.rotate.texture_desc = Some(target_key);
+                    } else {
+                        self.rotate.texture = ComPtr(ptr::null_mut());
+                        self.rotate.texture_desc = None;
+                    }
                 }
-                if !self.rotate.texture.0.is_null()
+                if !self.rotate.texture.is_null()
                     && desc.Width == self.width as u32
                     && desc.Height == self.height as u32
                 {
@@ -680,39 +904,41 @@ impl Capturer {
                         },
                     };
                     let mut input_view = ptr::null_mut();
-                    (*self.rotate.video_device.0).CreateVideoProcessorInputView(
+                    let hr_in = (*self.rotate.video_device.0).CreateVideoProcessorInputView(
                         self.texture.0 as *mut _,
                         self.rotate.video_processor_enum.0 as *mut _,
                         &input_view_desc,
                         &mut input_view,
                     );
-                    if !input_view.is_null() {
+                    if hr_in == S_OK && !input_view.is_null() {
                         let input_view = ComPtr(input_view);
                         let mut output_view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC =
                             mem::zeroed();
                         output_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
                         output_view_desc.u.Texture2D_mut().MipSlice = 0;
                         let mut output_view = ptr::null_mut();
-                        (*self.rotate.video_device.0).CreateVideoProcessorOutputView(
-                            self.rotate.texture.0 .0 as *mut _,
+                        let hr_out = (*self.rotate.video_device.0).CreateVideoProcessorOutputView(
+                            self.rotate.texture.0 as *mut _,
                             self.rotate.video_processor_enum.0 as *mut _,
                             &output_view_desc,
                             &mut output_view,
                         );
-                        if !output_view.is_null() {
+                        if hr_out == S_OK && !output_view.is_null() {
                             let output_view = ComPtr(output_view);
                             let mut stream_data: D3D11_VIDEO_PROCESSOR_STREAM = mem::zeroed();
                             stream_data.Enable = TRUE;
                             stream_data.pInputSurface = input_view.0;
-                            (*self.rotate.video_context.0).VideoProcessorBlt(
+                            let hr_blt = (*self.rotate.video_context.0).VideoProcessorBlt(
                                 self.rotate.video_processor.0,
                                 output_view.0,
                                 0,
                                 1,
                                 &stream_data,
                             );
-                            final_texture = self.rotate.texture.0 .0 as *mut c_void;
-                            rotation = 0;
+                            if hr_blt == S_OK {
+                                final_texture = self.rotate.texture.0 as *mut c_void;
+                                rotation = 0;
+                            }
                         }
                     }
                 }
@@ -722,29 +948,36 @@ impl Capturer {
     }
 
     fn release_frame(&mut self) -> io::Result<()> {
-        if self.duplication.is_null() {
-            return Ok(());
-        }
         let mut first_error = None;
-        // Unmap before ReleaseFrame invalidates the desktop surface; use the same
-        // order for staging surfaces. Cleanup advances Mapped -> Acquired -> Idle,
-        // while Idle is a no-op. Advance state even on errors to avoid retrying
-        // cleanup, but still attempt ReleaseFrame if unmapping fails.
+        // Release the previous frame's desktop texture reference BEFORE ReleaseFrame()
+        // to satisfy Microsoft's DXGI Desktop Duplication contract, and always unmap
+        // staging surfaces even when WGC is active (`duplication` is null).
+        self.texture = ComPtr(ptr::null_mut());
         unsafe {
             if self.frame_state == FrameState::Mapped {
                 let result = if self.fastlane {
-                    wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
+                    if !self.duplication.is_null() {
+                        wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
+                    } else {
+                        Ok(())
+                    }
                 } else if !self.surface.is_null() {
-                    wrap_hresult((*self.surface.0).Unmap())
+                    let res = wrap_hresult((*self.surface.0).Unmap());
+                    self.surface = ComPtr(ptr::null_mut());
+                    res
                 } else {
                     Ok(())
                 };
-                self.frame_state = FrameState::Acquired;
+                self.frame_state = if self.duplication.is_null() {
+                    FrameState::Idle
+                } else {
+                    FrameState::Acquired
+                };
                 if let Err(err) = result {
                     first_error = Some(err);
                 }
             }
-            if self.frame_state == FrameState::Acquired {
+            if !self.duplication.is_null() && self.frame_state == FrameState::Acquired {
                 let result = wrap_hresult((*self.duplication.0).ReleaseFrame());
                 self.frame_state = FrameState::Idle;
                 if first_error.is_none() {
@@ -775,6 +1008,12 @@ impl Drop for Capturer {
         if let Err(err) = self.release_frame() {
             eprintln!("DXGI frame cleanup failed: {err}");
         }
+        self.hdr = None;
+        self.staging_texture = ComPtr(ptr::null_mut());
+        self.surface = ComPtr(ptr::null_mut());
+        self.texture = ComPtr(ptr::null_mut());
+        self.duplication = ComPtr(ptr::null_mut());
+        self.wgc = None;
     }
 }
 
@@ -929,11 +1168,13 @@ impl Displays {
 impl Iterator for Displays {
     type Item = Display;
     fn next(&mut self) -> Option<Display> {
-        if let Some(res) = self.read_and_invalidate() {
-            res
-        } else {
-            // We need to replace the adapter.
-
+        // Multi-GPU systems (e.g. headless compute GPUs or iGPU + dGPU) can have
+        // multiple consecutive adapters with 0 outputs before an adapter that owns
+        // active monitors. Keep advancing until EnumAdapters1 returns null.
+        loop {
+            if let Some(res) = self.read_and_invalidate() {
+                return res;
+            }
             self.ndisplay = 0;
             self.nadapter += 1;
 
@@ -942,13 +1183,6 @@ impl Iterator for Displays {
                 (*self.factory.0).EnumAdapters1(self.nadapter, &mut adapter);
                 ComPtr(adapter)
             };
-
-            if let Some(res) = self.read_and_invalidate() {
-                res
-            } else {
-                // All subsequent adapters will also be empty.
-                None
-            }
         }
     }
 }
@@ -1053,5 +1287,6 @@ struct Rotate {
     video_device: ComPtr<ID3D11VideoDevice>,
     video_processor_enum: ComPtr<ID3D11VideoProcessorEnumerator>,
     video_processor: ComPtr<ID3D11VideoProcessor>,
-    texture: (ComPtr<ID3D11Texture2D>, bool),
+    texture: ComPtr<ID3D11Texture2D>,
+    texture_desc: Option<(u32, u32, DXGI_FORMAT)>,
 }
