@@ -30,8 +30,8 @@ use winapi::{
     um::{
         d3d11::{
             ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-            D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, IID_ID3D11Texture2D,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, IID_ID3D11Texture2D,
         },
         libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         unknwnbase::IUnknown,
@@ -861,7 +861,8 @@ pub struct WgcCapturer {
     winrt_device: ComPtr<IUnknown>,
     device: ComPtr<ID3D11Device>,
     context: ComPtr<ID3D11DeviceContext>,
-    output_texture: ComPtr<ID3D11Texture2D>,
+    output_textures: [ComPtr<ID3D11Texture2D>; 2],
+    output_slot: usize,
     output_desc: Option<(u32, u32, DXGI_FORMAT)>,
     frame_arrived_token: Option<EventRegistrationToken>,
     item_closed_token: Option<EventRegistrationToken>,
@@ -962,15 +963,27 @@ impl WgcCapturer {
             let item = ComPtr(item_ptr as *mut IGraphicsCaptureItem);
 
             let mut item_size = SizeInt32 {
-                width: width as i32,
-                height: height as i32,
+                width: 0,
+                height: 0,
             };
             let hr = ((*(*item.0).lp_vtbl).get_size)(item.0, &mut item_size);
             if hr != S_OK || item_size.width <= 0 || item_size.height <= 0 {
-                item_size = SizeInt32 {
-                    width: width as i32,
-                    height: height as i32,
-                };
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WGC item get_Size failed or returned invalid size: hr={hr:#x} ({}x{})",
+                        item_size.width, item_size.height
+                    ),
+                ));
+            }
+            if item_size.width as usize != width || item_size.height as usize != height {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "WGC item size {}x{} does not match expected display size {}x{}",
+                        item_size.width, item_size.height, width, height
+                    ),
+                ));
             }
 
             let pixel_format = if output_is_hdr(output) {
@@ -1091,7 +1104,8 @@ impl WgcCapturer {
                 winrt_device,
                 device: ComPtr(device),
                 context: ComPtr(context),
-                output_texture: ComPtr(ptr::null_mut()),
+                output_textures: [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())],
+                output_slot: 0,
                 output_desc: None,
                 frame_arrived_token: Some(frame_token),
                 item_closed_token,
@@ -1159,6 +1173,7 @@ impl WgcCapturer {
         }
         unsafe {
             self.drain_and_discard_frames();
+            self.clear_output_textures();
             let hr = ((*(*self.frame_pool.0).lp_vtbl).recreate)(
                 self.frame_pool.0,
                 self.winrt_device.0,
@@ -1174,8 +1189,34 @@ impl WgcCapturer {
             }
         }
         self.pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        self.output_texture = ComPtr(ptr::null_mut());
+        Ok(())
+    }
+
+    fn clear_output_textures(&mut self) {
+        self.output_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        self.output_slot = 0;
         self.output_desc = None;
+    }
+
+    unsafe fn check_device_removed(&self) -> io::Result<()> {
+        let removed_hr = (*self.device.0).GetDeviceRemovedReason();
+        if removed_hr != S_OK {
+            log::warn!("WGC D3D11 device removed: hr={removed_hr:#x}");
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        Ok(())
+    }
+
+    /// Lightweight non-blocking liveness probe that never waits, copies pixels,
+    /// or consumes queued WGC frames.
+    pub fn probe_health(&self) -> io::Result<()> {
+        unsafe {
+            self.check_device_removed()?;
+        }
+        if self.signal.is_closed() {
+            log::info!("WGC capture item closed");
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
         Ok(())
     }
 
@@ -1187,11 +1228,7 @@ impl WgcCapturer {
         timeout_ms: UINT,
     ) -> io::Result<(*mut ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
         unsafe {
-            let removed_hr = (*self.device.0).GetDeviceRemovedReason();
-            if removed_hr != S_OK {
-                log::warn!("WGC D3D11 device removed: hr={removed_hr:#x}");
-                return Err(io::ErrorKind::ConnectionReset.into());
-            }
+            self.check_device_removed()?;
             if self.signal.is_closed() {
                 log::info!("WGC capture item closed");
                 return Err(io::ErrorKind::ConnectionReset.into());
@@ -1212,6 +1249,7 @@ impl WgcCapturer {
                     break latest;
                 }
                 if !self.signal.wait_until(deadline)? {
+                    self.check_device_removed()?;
                     if let Some(latest) = self.try_take_latest_frame()? {
                         break latest;
                     }
@@ -1226,6 +1264,7 @@ impl WgcCapturer {
             let hr_size = ((*(*frame.0).lp_vtbl).get_content_size)(frame.0, &mut content_size);
             if hr_size != S_OK || content_size.width <= 0 || content_size.height <= 0 {
                 close_and_release_frame(frame);
+                self.check_device_removed()?;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
 
@@ -1243,6 +1282,8 @@ impl WgcCapturer {
                     );
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
+                self.drain_and_discard_frames();
+                self.clear_output_textures();
                 let hr_recreate = ((*(*self.frame_pool.0).lp_vtbl).recreate)(
                     self.frame_pool.0,
                     self.winrt_device.0,
@@ -1262,6 +1303,7 @@ impl WgcCapturer {
             let hr_surf = ((*(*frame.0).lp_vtbl).get_surface)(frame.0, &mut surface_ptr);
             if hr_surf != S_OK || surface_ptr.is_null() {
                 close_and_release_frame(frame);
+                self.check_device_removed()?;
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     format!("WGC get_Surface failed: {hr_surf:#x}"),
@@ -1277,6 +1319,7 @@ impl WgcCapturer {
             if hr_qi != S_OK || access_ptr.is_null() {
                 drop(surface);
                 close_and_release_frame(frame);
+                self.check_device_removed()?;
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     format!("WGC QueryInterface(IDirect3DDxgiInterfaceAccess) failed: {hr_qi:#x}"),
@@ -1294,6 +1337,7 @@ impl WgcCapturer {
                 drop(access);
                 drop(surface);
                 close_and_release_frame(frame);
+                self.check_device_removed()?;
                 return Err(io::Error::new(
                     io::ErrorKind::Other,
                     format!("WGC GetInterface(ID3D11Texture2D) failed: {hr_tex:#x}"),
@@ -1304,17 +1348,29 @@ impl WgcCapturer {
             let mut src_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
             (*src_tex.0).GetDesc(&mut src_desc);
 
-            let target_w = self.expected_width.min(content_size.width as u32);
-            let target_h = self.expected_height.min(content_size.height as u32);
-            if target_w == 0 || target_h == 0 || src_desc.Width == 0 || src_desc.Height == 0 {
+            if content_size.width as u32 != self.expected_width
+                || content_size.height as u32 != self.expected_height
+                || src_desc.Width != self.expected_width
+                || src_desc.Height != self.expected_height
+            {
                 drop(src_tex);
                 drop(access);
                 drop(surface);
                 close_and_release_frame(frame);
-                return Err(io::ErrorKind::WouldBlock.into());
+                log::info!(
+                    "WGC frame size mismatch: expected={}x{}, content={}x{}, tex={}x{}, requesting capture refresh",
+                    self.expected_width,
+                    self.expected_height,
+                    content_size.width,
+                    content_size.height,
+                    src_desc.Width,
+                    src_desc.Height
+                );
+                return Err(io::ErrorKind::ConnectionReset.into());
             }
 
-            let ensure_res = self.ensure_output_texture(target_w, target_h, src_desc.Format);
+            let ensure_res =
+                self.ensure_output_textures(self.expected_width, self.expected_height, src_desc.Format);
             if let Err(err) = ensure_res {
                 drop(src_tex);
                 drop(access);
@@ -1323,31 +1379,16 @@ impl WgcCapturer {
                 return Err(err);
             }
 
-            if src_desc.Width == target_w && src_desc.Height == target_h {
-                (*self.context.0).CopyResource(self.output_texture.0 as *mut _, src_tex.0 as *mut _);
-            } else {
-                let src_box = D3D11_BOX {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: target_w.min(src_desc.Width),
-                    bottom: target_h.min(src_desc.Height),
-                    back: 1,
-                };
-                (*self.context.0).CopySubresourceRegion(
-                    self.output_texture.0 as *mut _,
-                    0,
-                    0,
-                    0,
-                    0,
-                    src_tex.0 as *mut _,
-                    0,
-                    &src_box,
-                );
-            }
+            let slot = self.output_slot;
+            self.output_slot ^= 1;
+            let out_tex = self.output_textures[slot].0;
+            (*self.context.0).CopyResource(out_tex as *mut _, src_tex.0 as *mut _);
+            // Flush immediately so downstream VRAM encoders opening the shared handle
+            // on an independent D3D11 device observe the submitted copy.
+            (*self.context.0).Flush();
 
             let mut out_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
-            (*self.output_texture.0).GetDesc(&mut out_desc);
+            (*out_tex).GetDesc(&mut out_desc);
 
             // Release every reference tied to the WGC swapchain slot before returning.
             drop(src_tex);
@@ -1356,13 +1397,14 @@ impl WgcCapturer {
             close_and_release_frame(frame);
 
             self.received_first_frame = true;
-            Ok((self.output_texture.0, out_desc))
+            Ok((out_tex, out_desc))
         }
     }
 
     unsafe fn try_take_latest_frame(&self) -> io::Result<Option<ComPtr<IDirect3D11CaptureFrame>>> {
+        const MAX_FRAME_DRAIN_ITERS: usize = 16;
         let mut latest: Option<ComPtr<IDirect3D11CaptureFrame>> = None;
-        loop {
+        for _ in 0..MAX_FRAME_DRAIN_ITERS {
             let mut next_ptr: *mut IDirect3D11CaptureFrame = ptr::null_mut();
             let hr = ((*(*self.frame_pool.0).lp_vtbl).try_get_next_frame)(
                 self.frame_pool.0,
@@ -1388,49 +1430,59 @@ impl WgcCapturer {
     }
 
     unsafe fn drain_and_discard_frames(&self) {
-        while let Ok(Some(frame)) = self.try_take_latest_frame() {
+        if let Ok(Some(frame)) = self.try_take_latest_frame() {
             close_and_release_frame(frame);
         }
     }
 
-    unsafe fn ensure_output_texture(
+    unsafe fn ensure_output_textures(
         &mut self,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> io::Result<()> {
-        if !self.output_texture.is_null() && self.output_desc == Some((width, height, format)) {
+        if !self.output_textures[0].is_null()
+            && !self.output_textures[1].is_null()
+            && self.output_desc == Some((width, height, format))
+        {
             return Ok(());
         }
-        let mut desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-            CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_SHARED,
-        };
-        let mut tex: *mut ID3D11Texture2D = ptr::null_mut();
-        let mut hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
-        if hr != S_OK || tex.is_null() {
-            desc.MiscFlags = 0;
-            tex = ptr::null_mut();
-            hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
+        let mut created: [ComPtr<ID3D11Texture2D>; 2] =
+            [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        for slot in created.iter_mut() {
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED,
+            };
+            let mut tex: *mut ID3D11Texture2D = ptr::null_mut();
+            let mut hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
+            if hr != S_OK || tex.is_null() {
+                desc.MiscFlags = 0;
+                tex = ptr::null_mut();
+                hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
+            }
+            if hr != S_OK || tex.is_null() {
+                self.check_device_removed()?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("WGC CreateTexture2D({width}x{height}, fmt={format}) failed: {hr:#x}"),
+                ));
+            }
+            *slot = ComPtr(tex);
         }
-        if hr != S_OK || tex.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("WGC CreateTexture2D({width}x{height}, fmt={format}) failed: {hr:#x}"),
-            ));
-        }
-        self.output_texture = ComPtr(tex);
+        self.output_textures = created;
+        self.output_slot = 0;
         self.output_desc = Some((width, height, format));
         Ok(())
     }
@@ -1459,7 +1511,7 @@ impl Drop for WgcCapturer {
                 }
                 self.item = ComPtr(ptr::null_mut());
             }
-            self.output_texture = ComPtr(ptr::null_mut());
+            self.clear_output_textures();
             self.winrt_device = ComPtr(ptr::null_mut());
             self.context = ComPtr(ptr::null_mut());
             self.device = ComPtr(ptr::null_mut());

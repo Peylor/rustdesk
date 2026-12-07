@@ -78,6 +78,13 @@ impl ActiveWgc {
             ActiveWgc::Ipc(c) => c.fallback_to_sdr(),
         }
     }
+
+    fn probe_health(&mut self) -> io::Result<()> {
+        match self {
+            ActiveWgc::InProcess(c) => c.probe_health(),
+            ActiveWgc::Ipc(c) => c.probe_health(),
+        }
+    }
 }
 
 pub struct Capturer {
@@ -195,7 +202,9 @@ impl Capturer {
                         wgc_capturer = Some(ActiveWgc::InProcess(cap));
                     }
                     Err(err) => {
-                        if wgc::is_default_interactive_desktop() {
+                        if wgc::is_default_interactive_desktop()
+                            && wgc_ipc::is_current_process_system()
+                        {
                             let disp_name = String::from_utf16_lossy(display.name());
                             let luid = (
                                 adapter_desc1.AdapterLuid.LowPart,
@@ -559,8 +568,13 @@ impl Capturer {
         if self.is_gdi() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
-        if let Some(wgc) = self.wgc.as_mut() {
-            return wgc.acquire_texture(NO_WAIT).map(|_| ());
+        if self.wgc.is_some() {
+            self.release_frame()?;
+            return self
+                .wgc
+                .as_mut()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?
+                .probe_health();
         }
         if self.duplication.is_null() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
@@ -1266,7 +1280,9 @@ fn wrap_hresult(x: HRESULT) -> io::Result<()> {
     use std::io::ErrorKind::*;
     Err((match x {
         S_OK => return Ok(()),
-        DXGI_ERROR_ACCESS_LOST => ConnectionReset,
+        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET => {
+            ConnectionReset
+        }
         DXGI_ERROR_WAIT_TIMEOUT => TimedOut,
         DXGI_ERROR_INVALID_CALL => InvalidData,
         E_ACCESSDENIED => PermissionDenied,

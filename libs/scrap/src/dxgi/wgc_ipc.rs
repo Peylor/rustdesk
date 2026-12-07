@@ -85,12 +85,18 @@ const SECURITY_IMPERSONATION: i32 = 2;
 const TOKEN_PRIMARY: i32 = 1;
 const MAXIMUM_ALLOWED: DWORD = 0x0200_0000;
 const ERROR_BROKEN_PIPE: DWORD = 109;
+const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
 const ERROR_PIPE_CONNECTED: DWORD = 535;
 const ERROR_IO_PENDING: DWORD = 997;
 const ERROR_NO_TOKEN: DWORD = 1008;
 const WAIT_OBJECT_0: DWORD = 0;
 const WAIT_TIMEOUT: DWORD = 258;
 const S_FALSE_HR: i32 = 1;
+const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005u32 as HRESULT;
+const DXGI_ERROR_DEVICE_RESET: HRESULT = 0x887A_0007u32 as HRESULT;
+const TOKEN_USER_CLASS: DWORD = 1;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 0x0000_0002;
+const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
 const D3D11_RESOURCE_MISC_SHARED_NTHANDLE: UINT = 0x0000_0800;
 const DXGI_SHARED_RESOURCE_READ: DWORD = 0x8000_0000;
@@ -114,11 +120,8 @@ const IID_ID3D11_DEVICE1: GUID = GUID {
 const HELPER_FLAG: &str = "--wgc-helper";
 const HELPER_CONNECT_TIMEOUT_MS: u64 = 2500;
 const FIRST_FRAME_MIN_WAIT_MS: u64 = 250;
-const GPU_FENCE_TIMEOUT_MS: u64 = 20;
+const GPU_FENCE_TIMEOUT_MS: u64 = 150;
 const MAX_ERR_MSG_LEN: usize = 256;
-
-// Restrict pipe access strictly to LocalSystem (SY) and the interactive user (IU).
-const PIPE_SDDL: &str = "D:(A;;GRGW;;;SY)(A;;GRGW;;;IU)";
 
 // Binary wire protocol tags.
 const MSG_READY: u8 = 1;
@@ -241,6 +244,19 @@ struct ProcessEntry32W {
     sz_exe_file: [u16; 260],
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+struct SidAndAttributes {
+    sid: LPVOID,
+    attributes: DWORD,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct TokenUser {
+    user: SidAndAttributes,
+}
+
 // --- Dynamically Loaded Win32 APIs ---
 
 type FnCloseHandle = unsafe extern "system" fn(HANDLE) -> BOOL;
@@ -314,6 +330,9 @@ type FnCreateProcessAsUserW = unsafe extern "system" fn(
     *mut ProcessInformation,
 ) -> BOOL;
 type FnOpenProcessToken = unsafe extern "system" fn(HANDLE, DWORD, *mut HANDLE) -> BOOL;
+type FnGetTokenInformation =
+    unsafe extern "system" fn(HANDLE, DWORD, LPVOID, DWORD, *mut DWORD) -> BOOL;
+type FnConvertSidToStringSidW = unsafe extern "system" fn(LPVOID, *mut LPWSTR) -> BOOL;
 type FnDuplicateTokenEx = unsafe extern "system" fn(
     HANDLE,
     DWORD,
@@ -322,6 +341,8 @@ type FnDuplicateTokenEx = unsafe extern "system" fn(
     i32,
     *mut HANDLE,
 ) -> BOOL;
+type FnBCryptGenRandom = unsafe extern "system" fn(LPVOID, *mut u8, DWORD, DWORD) -> i32;
+type FnRtlGenRandom = unsafe extern "system" fn(*mut u8, DWORD) -> u8;
 type FnWtsQueryUserToken = unsafe extern "system" fn(DWORD, *mut HANDLE) -> BOOL;
 type FnCreateEnvironmentBlock = unsafe extern "system" fn(*mut LPVOID, HANDLE, BOOL) -> BOOL;
 type FnDestroyEnvironmentBlock = unsafe extern "system" fn(LPVOID) -> BOOL;
@@ -374,7 +395,11 @@ struct Win32IpcApi {
     convert_sddl_w: FnConvertSddlW,
     create_process_as_user_w: FnCreateProcessAsUserW,
     open_process_token: FnOpenProcessToken,
+    get_token_information: FnGetTokenInformation,
+    convert_sid_to_string_sid_w: FnConvertSidToStringSidW,
     duplicate_token_ex: FnDuplicateTokenEx,
+    bcrypt_gen_random: Option<FnBCryptGenRandom>,
+    rtl_gen_random: Option<FnRtlGenRandom>,
     wts_query_user_token: Option<FnWtsQueryUserToken>,
     create_environment_block: Option<FnCreateEnvironmentBlock>,
     destroy_environment_block: Option<FnDestroyEnvironmentBlock>,
@@ -419,6 +444,7 @@ fn load_ipc_api() -> io::Result<Win32IpcApi> {
         .get_or_init(|| unsafe {
             let k32 = load_system_dll("kernel32.dll")?;
             let adv = load_system_dll("advapi32.dll")?;
+            let bcrypt = load_system_dll("bcrypt.dll").ok();
             let wts = load_system_dll("wtsapi32.dll").ok();
             let uenv = load_system_dll("userenv.dll").ok();
             let u32_mod = load_system_dll("user32.dll").ok();
@@ -462,7 +488,12 @@ fn load_ipc_api() -> io::Result<Win32IpcApi> {
                 )?,
                 create_process_as_user_w: resolve_proc(adv, b"CreateProcessAsUserW\0")?,
                 open_process_token: resolve_proc(adv, b"OpenProcessToken\0")?,
+                get_token_information: resolve_proc(adv, b"GetTokenInformation\0")?,
+                convert_sid_to_string_sid_w: resolve_proc(adv, b"ConvertSidToStringSidW\0")?,
                 duplicate_token_ex: resolve_proc(adv, b"DuplicateTokenEx\0")?,
+                bcrypt_gen_random: bcrypt
+                    .and_then(|m| resolve_proc_opt(m, b"BCryptGenRandom\0")),
+                rtl_gen_random: resolve_proc_opt(adv, b"SystemFunction036\0"),
                 wts_query_user_token: wts
                     .and_then(|m| resolve_proc_opt(m, b"WTSQueryUserToken\0")),
                 create_environment_block: uenv
@@ -604,8 +635,8 @@ unsafe fn pipe_read_exact(
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
                     return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "WGC helper pipe read timed out",
+                        io::ErrorKind::ConnectionReset,
+                        "WGC helper pipe read timed out mid-frame",
                     ));
                 }
                 if (api.get_overlapped_result)(pipe, &mut ov, &mut n, FALSE) == FALSE {
@@ -667,7 +698,17 @@ unsafe fn pipe_write_all(
                     .min(u32::MAX as u128) as DWORD;
                 let w = (api.wait_for_single_object)(event, rem);
                 if w != WAIT_OBJECT_0 {
-                    let _ = cancel_overlapped_safely(api, pipe, &mut ov);
+                    let (completed, transferred) = cancel_overlapped_safely(api, pipe, &mut ov);
+                    if completed {
+                        if transferred == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "WGC helper pipe write returned 0 bytes",
+                            ));
+                        }
+                        written_total += transferred as usize;
+                        continue;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "WGC helper pipe write timed out",
@@ -833,9 +874,10 @@ unsafe fn create_event_query(device: *mut ID3D11Device) -> io::Result<ComPtr<ID3
 /// (critical on AMD and Intel WDDM drivers where `Flush()` alone does not fence).
 unsafe fn gpu_fence_wait(
     api: &Win32IpcApi,
+    device: *mut ID3D11Device,
     context: *mut ID3D11DeviceContext,
     query: *mut ID3D11Query,
-) {
+) -> io::Result<()> {
     let async_obj = query as *mut ID3D11Asynchronous;
     (*context).End(async_obj);
     (*context).Flush();
@@ -851,11 +893,26 @@ unsafe fn gpu_fence_wait(
             0,
         );
         if hr == S_OK && done != FALSE {
-            break;
+            return Ok(());
+        }
+        if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+            let removed = (*device).GetDeviceRemovedReason();
+            log::warn!("WGC IPC GPU fence detected device lost: hr={hr:#x}, removed={removed:#x}");
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        if hr != S_FALSE_HR && hr != S_OK {
+            let removed = (*device).GetDeviceRemovedReason();
+            log::warn!("WGC IPC GPU fence GetData failed: hr={hr:#x}, removed={removed:#x}");
+            return Err(io::ErrorKind::ConnectionReset.into());
         }
         let now = Instant::now();
-        if hr != S_FALSE_HR || now >= deadline {
-            break;
+        if now >= deadline {
+            let removed = (*device).GetDeviceRemovedReason();
+            log::warn!(
+                "WGC IPC GPU fence timed out after {}ms (removed={removed:#x})",
+                GPU_FENCE_TIMEOUT_MS
+            );
+            return Err(io::ErrorKind::ConnectionReset.into());
         }
         if now < spin_until {
             let _ = (api.switch_to_thread)();
@@ -863,6 +920,146 @@ unsafe fn gpu_fence_wait(
             thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+unsafe fn get_token_user_sid(api: &Win32IpcApi, token: HANDLE) -> io::Result<String> {
+    let mut needed: DWORD = 0;
+    let _ = (api.get_token_information)(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+    let err = GetLastError();
+    if needed == 0 || (err != ERROR_INSUFFICIENT_BUFFER && err != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("GetTokenInformation(TokenUser, size) failed: {err}"),
+        ));
+    }
+    if (needed as usize) < mem::size_of::<TokenUser>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation(TokenUser) returned undersized buffer: {needed}"),
+        ));
+    }
+    let word_len = (needed as usize + mem::size_of::<usize>() - 1) / mem::size_of::<usize>();
+    let mut buf = vec![0usize; word_len];
+    if (api.get_token_information)(
+        token,
+        TOKEN_USER_CLASS,
+        buf.as_mut_ptr() as LPVOID,
+        needed,
+        &mut needed,
+    ) == FALSE
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("GetTokenInformation(TokenUser) failed: {}", GetLastError()),
+        ));
+    }
+    if (needed as usize) < mem::size_of::<TokenUser>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation(TokenUser) wrote undersized data: {needed}"),
+        ));
+    }
+    let token_user = &*(buf.as_ptr() as *const TokenUser);
+    if token_user.user.sid.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TokenUser SID pointer was null",
+        ));
+    }
+    let mut sid_w: LPWSTR = ptr::null_mut();
+    if (api.convert_sid_to_string_sid_w)(token_user.user.sid, &mut sid_w) == FALSE
+        || sid_w.is_null()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("ConvertSidToStringSidW failed: {}", GetLastError()),
+        ));
+    }
+    let _sid_guard = LocalMem {
+        ptr: sid_w as LPVOID,
+        free: api.local_free,
+    };
+    let mut len = 0usize;
+    while len < 256 && *sid_w.add(len) != 0 {
+        len += 1;
+    }
+    Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+        sid_w, len,
+    )))
+}
+
+/// Returns `true` only when the current process token belongs to `NT AUTHORITY\SYSTEM`
+/// (`S-1-5-18`). Non-SYSTEM interactive processes must not spawn `--wgc-helper`.
+pub fn is_current_process_system() -> bool {
+    let api = match load_ipc_api() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    unsafe {
+        let mut token_raw: HANDLE = ptr::null_mut();
+        if (api.open_process_token)((api.get_current_process)(), TOKEN_QUERY, &mut token_raw)
+            == FALSE
+        {
+            return false;
+        }
+        let token = match OwnedHandle::new(token_raw, api.close_handle) {
+            Some(t) => t,
+            None => return false,
+        };
+        match get_token_user_sid(&api, token.raw()) {
+            Ok(sid) => sid.eq_ignore_ascii_case(LOCAL_SYSTEM_SID),
+            Err(_) => false,
+        }
+    }
+}
+
+fn build_pipe_sddl(user_sid: &str) -> io::Result<String> {
+    let valid = user_sid.len() <= 128
+        && user_sid.strip_prefix("S-1-").map_or(false, |rest| {
+            let mut count = 0usize;
+            for seg in rest.split('-') {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                count += 1;
+            }
+            count >= 2
+        });
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Refusing invalid user SID for WGC pipe SDDL: {user_sid}"),
+        ));
+    }
+    Ok(format!("D:(A;;GA;;;SY)(A;;GRGW;;;{user_sid})"))
+}
+
+unsafe fn generate_random_hex_128(api: &Win32IpcApi) -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let ok = if let Some(bcrypt_rng) = api.bcrypt_gen_random {
+        bcrypt_rng(
+            ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as DWORD,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        ) == 0
+    } else if let Some(rtl_rng) = api.rtl_gen_random {
+        rtl_rng(bytes.as_mut_ptr(), bytes.len() as DWORD) != 0
+    } else {
+        false
+    };
+    if !ok {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "CSPRNG unavailable for WGC named pipe suffix",
+        ));
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 // --- User-Session Token Discovery & Safe Process Launch ---
@@ -1007,8 +1204,12 @@ unsafe fn create_kill_on_close_job(api: &Win32IpcApi) -> io::Result<OwnedHandle>
     Ok(job)
 }
 
-unsafe fn create_hardened_pipe(api: &Win32IpcApi, pipe_name: &str) -> io::Result<OwnedHandle> {
-    let sddl_w = to_wide(PIPE_SDDL);
+unsafe fn create_hardened_pipe(
+    api: &Win32IpcApi,
+    pipe_name: &str,
+    sddl: &str,
+) -> io::Result<OwnedHandle> {
+    let sddl_w = to_wide(sddl);
     let mut sd: LPVOID = ptr::null_mut();
     if (api.convert_sddl_w)(sddl_w.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut()) == FALSE
         || sd.is_null()
@@ -1082,7 +1283,7 @@ fn quote_win_arg(arg: &str) -> String {
 
 unsafe fn spawn_user_helper(
     api: &Win32IpcApi,
-    session_id: DWORD,
+    user_token: &OwnedHandle,
     pipe_name: &str,
     luid_low: u32,
     luid_high: i32,
@@ -1091,7 +1292,6 @@ unsafe fn spawn_user_helper(
     height: u32,
     allow_hdr: bool,
 ) -> io::Result<(OwnedHandle, OwnedHandle, DWORD)> {
-    let user_token = acquire_session_user_token(api, session_id)?;
     let job = create_kill_on_close_job(api)?;
 
     let exe_path = env::current_exe().map_err(|e| {
@@ -1099,6 +1299,10 @@ unsafe fn spawn_user_helper(
     })?;
     let exe_str = exe_path.to_string_lossy();
     let exe_w = to_wide(&exe_str);
+    let work_dir_w = exe_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| to_wide(&p.to_string_lossy()));
     let hdr_flag = if allow_hdr { 1u8 } else { 0u8 };
     let cmd_str = format!(
         "{} {HELPER_FLAG} {} {luid_low} {luid_high} {} {width} {height} {hdr_flag}",
@@ -1121,7 +1325,15 @@ unsafe fn spawn_user_helper(
                 ptr: env_ptr,
                 destroy: destroy_env,
             });
+        } else {
+            log::warn!(
+                "CreateEnvironmentBlock failed (err={}); spawning WGC helper without user environment block",
+                GetLastError()
+            );
+            env_ptr = ptr::null_mut();
         }
+    } else {
+        log::warn!("CreateEnvironmentBlock unavailable; spawning WGC helper without user environment block");
     }
 
     let mut si: StartupInfoW = mem::zeroed();
@@ -1140,7 +1352,7 @@ unsafe fn spawn_user_helper(
         FALSE,
         creation_flags,
         env_ptr,
-        ptr::null(),
+        work_dir_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
         &mut si,
         &mut pi,
     );
@@ -1185,7 +1397,8 @@ unsafe fn spawn_user_helper(
 
 pub struct WgcIpcCapturer {
     api: Win32IpcApi,
-    output_texture: ComPtr<ID3D11Texture2D>,
+    output_textures: [ComPtr<ID3D11Texture2D>; 2],
+    output_slot: usize,
     shared_textures: [ComPtr<ID3D11Texture2D>; 2],
     event_query: ComPtr<ID3D11Query>,
     context: ComPtr<ID3D11DeviceContext>,
@@ -1213,11 +1426,15 @@ impl WgcIpcCapturer {
         height: u32,
         allow_hdr: bool,
     ) -> io::Result<Self> {
-        if device.is_null() || context.is_null() || width == 0 || height == 0 || device_name.is_empty()
+        if device.is_null()
+            || context.is_null()
+            || width == 0
+            || height == 0
+            || device_name.trim().is_empty()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "WgcIpcCapturer requires valid D3D11 device, context, name, and non-zero size",
+                "WgcIpcCapturer requires valid D3D11 device, context, non-blank name, and non-zero size",
             ));
         }
         if !wgc::is_default_interactive_desktop() {
@@ -1238,9 +1455,13 @@ impl WgcIpcCapturer {
                 ));
             }
 
+            let user_token = acquire_session_user_token(&api, session_id)?;
+            let user_sid = get_token_user_sid(&api, user_token.raw())?;
+            let pipe_sddl = build_pipe_sddl(&user_sid)?;
+            let rand_suffix = generate_random_hex_128(&api)?;
             let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pipe_name = format!("\\\\.\\pipe\\rustdesk_wgc_{pid}_{seq}");
-            let pipe = create_hardened_pipe(&api, &pipe_name)?;
+            let pipe_name = format!("\\\\.\\pipe\\rustdesk_wgc_{pid}_{seq}_{rand_suffix}");
+            let pipe = create_hardened_pipe(&api, &pipe_name, &pipe_sddl)?;
             let read_event = create_manual_event(&api)?;
             let write_event = create_manual_event(&api)?;
 
@@ -1265,7 +1486,7 @@ impl WgcIpcCapturer {
 
             let (child_process, job, child_pid) = match spawn_user_helper(
                 &api,
-                session_id,
+                &user_token,
                 &pipe_name,
                 luid.0,
                 luid.1,
@@ -1369,14 +1590,17 @@ impl WgcIpcCapturer {
                 }
             };
 
-            if ready.width == 0
-                || ready.height == 0
+            if ready.width != width
+                || ready.height != height
                 || ready.handle0 == 0
                 || ready.handle1 == 0
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "WGC helper returned invalid READY dimensions or shared handles",
+                    format!(
+                        "WGC helper READY mismatch: got {}x{} (expected {}x{}), handles={:#x}/{:#x}",
+                        ready.width, ready.height, width, height, ready.handle0, ready.handle1
+                    ),
                 ));
             }
 
@@ -1431,20 +1655,24 @@ impl WgcIpcCapturer {
                 CPUAccessFlags: 0,
                 MiscFlags: D3D11_RESOURCE_MISC_SHARED,
             };
-            let mut out_tex: *mut ID3D11Texture2D = ptr::null_mut();
-            let mut hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
-            if hr_out != S_OK || out_tex.is_null() {
-                out_desc.MiscFlags = 0;
-                out_tex = ptr::null_mut();
-                hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
+            let mut output_textures: [ComPtr<ID3D11Texture2D>; 2] =
+                [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+            for slot in output_textures.iter_mut() {
+                let mut out_tex: *mut ID3D11Texture2D = ptr::null_mut();
+                let mut hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
+                if hr_out != S_OK || out_tex.is_null() {
+                    out_desc.MiscFlags = 0;
+                    out_tex = ptr::null_mut();
+                    hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
+                }
+                if hr_out != S_OK || out_tex.is_null() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("WGC IPC output CreateTexture2D failed: {hr_out:#x}"),
+                    ));
+                }
+                *slot = ComPtr(out_tex);
             }
-            if hr_out != S_OK || out_tex.is_null() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("WGC IPC output CreateTexture2D failed: {hr_out:#x}"),
-                ));
-            }
-            let output_texture = ComPtr(out_tex);
             let event_query = create_event_query(device)?;
 
             (*device).AddRef();
@@ -1466,7 +1694,8 @@ impl WgcIpcCapturer {
                 context: ComPtr(context),
                 event_query,
                 shared_textures: [shared0, shared1],
-                output_texture,
+                output_textures,
+                output_slot: 0,
                 output_desc: out_desc,
                 pipe: Some(pipe),
                 read_event,
@@ -1499,10 +1728,46 @@ impl WgcIpcCapturer {
         Ok(())
     }
 
+    fn poison_pipe(&mut self) -> io::Error {
+        self.pipe = None;
+        io::ErrorKind::ConnectionReset.into()
+    }
+
+    /// Lightweight non-blocking liveness probe that never waits, copies pixels,
+    /// or consumes queued IPC frames.
+    pub fn probe_health(&mut self) -> io::Result<()> {
+        unsafe {
+            let removed_hr = (*self.device.0).GetDeviceRemovedReason();
+            if removed_hr != S_OK {
+                log::warn!("WGC IPC D3D11 device removed: hr={removed_hr:#x}");
+                return Err(self.poison_pipe());
+            }
+            let pipe = match self.pipe.as_ref() {
+                Some(p) => p.raw(),
+                None => return Err(io::ErrorKind::ConnectionReset.into()),
+            };
+            if (self.api.wait_for_single_object)(self.child_process.raw(), 0) != WAIT_TIMEOUT {
+                log::info!("WGC IPC helper process exited during health probe");
+                return Err(self.poison_pipe());
+            }
+            if pipe_available_bytes(&self.api, pipe).is_err() {
+                return Err(self.poison_pipe());
+            }
+        }
+        Ok(())
+    }
+
     pub fn acquire_texture(
         &mut self,
         timeout_ms: UINT,
     ) -> io::Result<(*mut ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
+        unsafe {
+            let removed_hr = (*self.device.0).GetDeviceRemovedReason();
+            if removed_hr != S_OK {
+                log::warn!("WGC IPC D3D11 device removed: hr={removed_hr:#x}");
+                return Err(self.poison_pipe());
+            }
+        }
         let pipe = match self.pipe.as_ref() {
             Some(p) => p.raw(),
             None => return Err(io::ErrorKind::ConnectionReset.into()),
@@ -1518,7 +1783,11 @@ impl WgcIpcCapturer {
             let mut latest = self.read_one_frame_msg(pipe, effective_timeout)?;
 
             // Drain any newer queued frames immediately so latency stays minimal.
-            while let Ok(avail) = pipe_available_bytes(&self.api, pipe) {
+            loop {
+                let avail = match pipe_available_bytes(&self.api, pipe) {
+                    Ok(a) => a,
+                    Err(_) => return Err(self.poison_pipe()),
+                };
                 if avail < (1 + FRAME_PAYLOAD_LEN) as u32 {
                     break;
                 }
@@ -1539,48 +1808,64 @@ impl WgcIpcCapturer {
                 || latest.height != self.output_desc.Height
                 || latest.format != self.output_desc.Format
             {
-                return Err(io::ErrorKind::ConnectionReset.into());
+                return Err(self.poison_pipe());
             }
 
+            let out_slot = self.output_slot;
+            self.output_slot ^= 1;
+            let out_tex = self.output_textures[out_slot].0;
             (*self.context.0).CopyResource(
-                self.output_texture.0 as *mut ID3D11Resource,
+                out_tex as *mut ID3D11Resource,
                 self.shared_textures[slot].0 as *mut ID3D11Resource,
             );
-            gpu_fence_wait(&self.api, self.context.0, self.event_query.0);
+            if gpu_fence_wait(&self.api, self.device.0, self.context.0, self.event_query.0).is_err()
+            {
+                return Err(self.poison_pipe());
+            }
             self.send_ack(pipe, latest.slot)?;
 
             self.received_first_frame = true;
-            Ok((self.output_texture.0, self.output_desc))
+            Ok((out_tex, self.output_desc))
         }
     }
 
-    unsafe fn read_one_frame_msg(&self, pipe: HANDLE, timeout_ms: u32) -> io::Result<FrameMsg> {
+    unsafe fn read_one_frame_msg(&mut self, pipe: HANDLE, timeout_ms: u32) -> io::Result<FrameMsg> {
         let mut tag = [0u8; 1];
-        pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut tag, timeout_ms)?;
+        match pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut tag, timeout_ms) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+            Err(_) => return Err(self.poison_pipe()),
+        }
         match tag[0] {
             MSG_FRAME => {
                 let mut payload = [0u8; FRAME_PAYLOAD_LEN];
-                pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut payload, 200)
-                    .map_err(|_| io::Error::from(io::ErrorKind::ConnectionReset))?;
+                if pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut payload, 200)
+                    .is_err()
+                {
+                    return Err(self.poison_pipe());
+                }
                 Ok(decode_frame_payload(&payload))
             }
             MSG_CLOSED => {
                 let mut payload = [0u8; CLOSED_PAYLOAD_LEN];
                 let _ = pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut payload, 100);
-                Err(io::ErrorKind::ConnectionReset.into())
+                Err(self.poison_pipe())
             }
             MSG_ERR => {
                 let mut hdr = [0u8; 6];
                 let _ = pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut hdr, 100);
-                Err(io::ErrorKind::ConnectionReset.into())
+                Err(self.poison_pipe())
             }
-            _ => Err(io::ErrorKind::ConnectionReset.into()),
+            _ => Err(self.poison_pipe()),
         }
     }
 
-    unsafe fn send_ack(&self, pipe: HANDLE, slot: u8) -> io::Result<()> {
+    unsafe fn send_ack(&mut self, pipe: HANDLE, slot: u8) -> io::Result<()> {
         let cmd = [CMD_ACK, slot, 0, 0];
-        pipe_write_all(&self.api, pipe, self.write_event.raw(), &cmd, 500)
+        if pipe_write_all(&self.api, pipe, self.write_event.raw(), &cmd, 500).is_err() {
+            return Err(self.poison_pipe());
+        }
+        Ok(())
     }
 }
 
@@ -1625,8 +1910,6 @@ unsafe fn find_adapter_and_output(
     }
     let factory = ComPtr(factory_ptr);
 
-    let mut fallback_match: Option<(ComPtr<IDXGIAdapter1>, ComPtr<IDXGIOutput1>, DXGI_OUTPUT_DESC)> =
-        None;
     let mut ai: UINT = 0;
     loop {
         let mut adapter_ptr: *mut IDXGIAdapter1 = ptr::null_mut();
@@ -1639,8 +1922,9 @@ unsafe fn find_adapter_and_output(
         if (*adapter.0).GetDesc1(&mut adesc) != S_OK {
             continue;
         }
-        let luid_matches =
-            adesc.AdapterLuid.LowPart == luid_low && adesc.AdapterLuid.HighPart == luid_high;
+        if adesc.AdapterLuid.LowPart != luid_low || adesc.AdapterLuid.HighPart != luid_high {
+            continue;
+        }
 
         let mut oi: UINT = 0;
         loop {
@@ -1673,25 +1957,16 @@ unsafe fn find_adapter_and_output(
             {
                 continue;
             }
-            let out1 = ComPtr(out1_ptr);
-            if luid_matches {
-                return Ok((adapter, out1, odesc));
-            }
-            if fallback_match.is_none() {
-                (*adapter.0).AddRef();
-                fallback_match = Some((ComPtr(adapter.0), out1, odesc));
-            }
+            return Ok((adapter, ComPtr(out1_ptr), odesc));
         }
     }
 
-    fallback_match.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Display {target_device_name} (LUID {luid_low:#x}:{luid_high:#x}) not found in user session"
-            ),
-        )
-    })
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "Display {target_device_name} (LUID {luid_low:#x}:{luid_high:#x}) not found in user session"
+        ),
+    ))
 }
 
 unsafe fn create_helper_d3d11_device(
@@ -2001,6 +2276,9 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
         Err(_) => return 2,
     };
     let device_name = &args[3];
+    if device_name.trim().is_empty() {
+        return 2;
+    }
     let width: u32 = match args[4].parse() {
         Ok(v) if v > 0 => v,
         _ => return 2,
@@ -2272,7 +2550,12 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
                         shared_textures[slot].0 as *mut ID3D11Resource,
                         src_tex as *mut ID3D11Resource,
                     );
-                    gpu_fence_wait(&api, context.0, event_query.0);
+                    if gpu_fence_wait(&api, device.0, context.0, event_query.0).is_err() {
+                        let closed_pkt = [MSG_CLOSED, 3, 0, 0];
+                        let _ =
+                            pipe_write_all(&api, pipe.raw(), write_event.raw(), &closed_pkt, 200);
+                        break;
+                    }
 
                     let pkt = encode_frame(&FrameMsg {
                         slot: slot as u8,
@@ -2367,5 +2650,18 @@ mod tests {
         );
         assert_eq!(quote_win_arg(r"\\.\DISPLAY10"), r#""\\.\DISPLAY10""#);
         assert_eq!(quote_win_arg(r#"a "b" c\"#), r#""a \"b\" c\\""#);
+    }
+
+    #[test]
+    fn pipe_sddl_validation() {
+        assert_eq!(
+            build_pipe_sddl("S-1-5-21-3623811015-3361044348-30300820-1013").unwrap(),
+            "D:(A;;GA;;;SY)(A;;GRGW;;;S-1-5-21-3623811015-3361044348-30300820-1013)"
+        );
+        assert!(build_pipe_sddl("IU").is_err());
+        assert!(build_pipe_sddl("S-1-").is_err());
+        assert!(build_pipe_sddl("S-1-SSS").is_err());
+        assert!(build_pipe_sddl("S-1-5-21)(A;;GA;;;WD").is_err());
+        assert!(build_pipe_sddl("").is_err());
     }
 }
