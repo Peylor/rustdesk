@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/peylor_branding.dart';
+import 'package:flutter_hbb/models/state_model.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -12,9 +14,9 @@ void main() {
     expect(MyTheme.themeModeFromString('system'), ThemeMode.system);
   });
 
-  testWidgets('PeylorAboutQuote cycles through all 3 Chinese quotes on tap',
+  testWidgets('PeylorAboutQuote cycles through all 4 Chinese quotes on tap',
       (tester) async {
-    expect(PeylorAboutQuote.quoteCount, 3);
+    expect(PeylorAboutQuote.quoteCount, 4);
     await tester.pumpWidget(
       const MaterialApp(
         home: Scaffold(
@@ -45,6 +47,13 @@ void main() {
     expect(
       find.bySemanticsLabel(
           '在明白有些事没有对错之后，依然坚定地去做自己相信的事，并为之负起责任 — Otto Apocalypse'),
+      findsWidgets,
+    );
+
+    await tester.tap(find.byType(PeylorAboutQuote));
+    await tester.pumpAndSettle();
+    expect(
+      find.bySemanticsLabel('大道之行也，天下为公 — 《礼记·礼运》'),
       findsWidgets,
     );
 
@@ -92,9 +101,31 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(
-      find.bySemanticsLabel(
-          '在明白有些事没有对错之后，依然坚定地去做自己相信的事，并为之负起责任 — Otto Apocalypse'),
+      find.bySemanticsLabel('大道之行也，天下为公 — 《礼记·礼运》'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('assets/icon.svg loads and renders Peylor icon cleanly via flutter_svg',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SvgPicture.asset('assets/icon.svg', width: 32, height: 32),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(SvgPicture), findsOneWidget);
+  });
+
+  test('checkUpdate clears updateUrl and stays disabled', () {
+    stateGlobal.updateUrl.value =
+        'https://github.com/rustdesk/rustdesk/releases/tag/1.5.5';
+    checkUpdate();
+    expect(stateGlobal.updateUrl.value, isEmpty);
   });
 }

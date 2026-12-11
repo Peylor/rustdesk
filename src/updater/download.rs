@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crate::hbbs_http::create_http_client_with_url_strict;
 use hbb_common::{bail, log, ResultType};
 use std::{

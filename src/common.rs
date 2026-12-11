@@ -12,7 +12,6 @@ use base::{config::keys, message_proto::*};
 #[cfg(not(target_os = "ios"))]
 use hbb_common::whoami;
 use hbb_common::{
-    allow_err,
     anyhow::{anyhow, Context},
     async_recursion::async_recursion,
     bail, base64,
@@ -1068,13 +1067,9 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
-        return;
-    }
-    let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
-    if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
-        std::thread::spawn(move || allow_err!(do_check_software_update()));
-    }
+    // Upstream stock update checks are disabled in this community build;
+    // users download updates manually from GitHub Releases.
+    clear_software_update_url();
 }
 
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
@@ -3126,6 +3121,14 @@ mod tests {
         for uuid in ["", "\r\nPING\r\n", "a b", "a\0", too_long.as_str()] {
             assert!(check_relay_uuid(uuid).is_err(), "accepted {uuid:?}");
         }
+    }
+
+    #[test]
+    fn check_software_update_clears_update_url_and_stays_disabled() {
+        *SOFTWARE_UPDATE_URL.lock().unwrap() =
+            "https://github.com/rustdesk/rustdesk/releases/tag/1.5.5".to_owned();
+        check_software_update();
+        assert!(SOFTWARE_UPDATE_URL.lock().unwrap().is_empty());
     }
 
     #[test]

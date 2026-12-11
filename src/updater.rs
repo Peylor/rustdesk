@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 mod artifact;
 mod download;
 
@@ -99,20 +101,16 @@ pub fn update_controlling_session_count(count: usize) {
 
 #[allow(dead_code)]
 pub fn start_auto_update() {
-    let _sender = TX_MSG.lock().unwrap();
+    // Disabled in this community build; updates are downloaded manually from GitHub.
 }
 
 #[allow(dead_code)]
 pub fn manually_check_update() -> ResultType<()> {
-    let sender = TX_MSG.lock().unwrap();
-    sender.send(UpdateMsg::CheckUpdate)?;
     Ok(())
 }
 
 #[allow(dead_code)]
 pub fn stop_auto_update() {
-    let sender = TX_MSG.lock().unwrap();
-    sender.send(UpdateMsg::Exit).unwrap_or_default();
 }
 
 #[inline]
@@ -472,43 +470,7 @@ fn wait_for_failed_update_retry() {
 /// Called from `start_os_service()` which runs as root via LaunchDaemon.
 #[cfg(target_os = "macos")]
 pub fn start_auto_update_macos() {
-    let spawn_result = std::thread::Builder::new()
-        .name("rustdesk-auto-update".to_owned())
-        .spawn(|| {
-            log::info!("[root-update] Auto-update scheduler thread started.");
-            std::thread::sleep(INITIAL_CHECK_DELAY);
-            wait_for_failed_update_retry();
-            let mut interval = DUR_ONE_DAY;
-            loop {
-                log::info!("[root-update] Running scheduled update check...");
-                let no_active_conns = has_no_active_conns_ipc();
-                if !no_active_conns {
-                    log::info!("[root-update] Active session in progress, retrying in 10 min.");
-                    interval = MIN_INTERVAL;
-                } else {
-                    match check_update_as_root() {
-                        Ok(update_started) => {
-                            if update_started {
-                                // The replacement script is detached and may fail
-                                // after this process returns. Always retry at the
-                                // failure interval until the new daemon replaces us.
-                                interval = RETRY_INTERVAL;
-                            } else {
-                                interval = DUR_ONE_DAY;
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("[root-update] Update check failed: {}", e);
-                            interval = RETRY_INTERVAL;
-                        }
-                    }
-                }
-                std::thread::sleep(interval);
-            }
-        });
-    if let Err(err) = spawn_result {
-        log::error!("[root-update] Failed to start scheduler thread: {}", err);
-    }
+    // Disabled in this community build; updates are downloaded manually from GitHub.
 }
 
 #[cfg(target_os = "macos")]
@@ -633,4 +595,16 @@ pub fn check_update_as_root() -> ResultType<bool> {
         );
     }
     result.map(|_| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_update_entrypoints_are_disabled_noops() {
+        start_auto_update();
+        assert!(manually_check_update().is_ok());
+        stop_auto_update();
+    }
 }

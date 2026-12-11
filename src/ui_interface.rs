@@ -611,13 +611,9 @@ pub fn set_share_rdp(_enable: bool) {
 
 #[inline]
 pub fn is_installed_lower_version() -> bool {
-    #[cfg(not(windows))]
-    return false;
-    #[cfg(windows)]
-    {
-        let b = crate::platform::windows::get_reg("BuildDate");
-        return crate::BUILD_DATE.cmp(&b).is_gt();
-    }
+    // Disabled in this community build so hot-updated or portable builds do
+    // not show the stock "Your installation is lower version" upgrade banner.
+    false
 }
 
 #[inline]
@@ -1774,6 +1770,11 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn is_installed_lower_version_always_disabled() {
+        assert!(!super::is_installed_lower_version());
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

@@ -525,8 +525,6 @@ class _GeneralState extends State<_General> {
   Widget other() {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
       if (!isWeb && isWindows && !incomingOnly)
         _OptionCheckBox(
@@ -602,20 +600,6 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
-        _OptionCheckBox(
-          context,
-          'Check for software update on startup',
-          kOptionEnableCheckUpdate,
-          isServer: false,
-        ),
-      if (showAutoUpdate)
-        _OptionCheckBox(
-          context,
-          'Auto update',
-          kOptionAllowAutoUpdate,
-          isServer: true,
-        ),
       if (isWindows && !outgoingOnly)
         _OptionCheckBox(
           context,
@@ -2900,7 +2884,7 @@ class _AboutState extends State<_About> {
                       // 5. Quiet Upstream Copyright & No-Warranty Footer (AGPL-3.0 §5(a)/(d))
                       SelectionArea(
                         child: Text(
-                          'Modified 2026-12-11 (Peylor Remote WGC/High-FPS Build · No Warranty)\n'
+                          'Modified 2026-12-12 (Peylor Remote WGC/High-FPS Build · No Warranty)\n'
                           'Upstream Copyright © $year Purslane Tech Pte. Ltd. · $licenseSummary',
                           textAlign: TextAlign.center,
                           style: TextStyle(

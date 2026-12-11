@@ -584,32 +584,17 @@ class _CmHeaderState extends State<_CmHeader>
   bool get wantKeepAlive => true;
 
   Widget _buildClientAvatar() {
-    return buildAvatarWidget(
-          avatar: client.avatar,
-          size: 70,
-          borderRadius: 15,
-          fallback: _buildInitialAvatar(),
-        ) ??
-        _buildInitialAvatar();
-  }
-
-  Widget _buildInitialAvatar() {
     return Container(
       width: 70,
       height: 70,
-      alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: Color(0xFF16151E),
-        border: Border.all(color: Color(0xFF6B59A8), width: 1.2),
+        color: const Color(0xFF0A0A0C),
+        border: Border.all(color: const Color(0xFF6B59A8), width: 1.2),
         borderRadius: BorderRadius.circular(15.0),
       ),
-      child: Text(
-        client.name.isNotEmpty ? client.name[0] : '?',
-        style: TextStyle(
-          fontWeight: FontWeight.bold,
-          color: Color(0xFFEDE9FE),
-          fontSize: 55,
-        ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14.0),
+        child: loadIcon(70),
       ),
     );
   }

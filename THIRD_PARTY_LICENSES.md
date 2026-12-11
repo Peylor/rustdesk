@@ -8,8 +8,9 @@ No font binaries (`.ttf` / `.otf`) are redistributed in the application bundle.
 For full open-source transparency and conservative compliance with the
 **SIL Open Font License, Version 1.1 (OFL-1.1)**, below are the exact copyright
 notices for every open-source typeface from which static vector glyph outlines
-(`flutter/lib/common/widgets/peylor_branding.dart` and `assets/logo/*.svg/.png/.ico`)
-were derived, followed by the verbatim SIL OFL-1.1 license text.
+(`flutter/lib/common/widgets/peylor_branding.dart`, `assets/logo/*.svg/.png/.ico`,
+and application icon assets) were derived, followed by the verbatim SIL OFL-1.1
+license text.
 
 ---
 

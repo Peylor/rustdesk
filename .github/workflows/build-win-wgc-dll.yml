@@ -167,7 +167,7 @@ jobs:
         shell: bash
         run: |
           cargo test --locked --release -p scrap --lib --features hwcodec,vram -- dxgi::wgc hwcodec::tests vram::repeat_tests --test-threads=1
-          cargo test --locked --release --lib --features hwcodec,vram,flutter -- video_qos static_refresh video_service::tests fps_calculate high_fps_queue_burst_slack
+          cargo test --locked --release --lib --features hwcodec,vram,flutter -- video_qos static_refresh video_service::tests fps_calculate high_fps_queue_burst_slack check_software_update_clears_update_url is_installed_lower_version_always_disabled auto_update_entrypoints_are_disabled_noops
 
       - name: Build librustdesk.dll
         shell: bash
