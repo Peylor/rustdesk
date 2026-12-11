@@ -868,6 +868,20 @@ fn run(vs: VideoService) -> ResultType<()> {
     let last_portable_service_running = crate::portable_service::client::running();
     #[cfg(not(windows))]
     let last_portable_service_running = false;
+    // Align the capture thread with the current input desktop (e.g., UAC/Winlogon)
+    // BEFORE allocating D3D11/GDI capturers and hardware NVENC sessions; otherwise a
+    // mismatch immediately bails at the loop top after burning an encoder session.
+    #[cfg(windows)]
+    if vs.source.is_monitor()
+        && !last_portable_service_running
+        && crate::platform::windows::desktop_changed()
+    {
+        if !crate::platform::windows::try_change_desktop()
+            && crate::platform::windows::desktop_changed()
+        {
+            bail!("Desktop changed");
+        }
+    }
 
     let display_idx = vs.idx;
     #[cfg(windows)]
@@ -892,10 +906,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
-    }
-    #[cfg(all(windows, feature = "vram"))]
-    if !c.is_gdi() {
-        VRamEncoder::set_fallback_gdi(sp.name(), false);
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
@@ -1166,7 +1176,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 #[cfg(windows)]
                 {
                     #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    if try_gdi > 0 && !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                     }
                     try_gdi = 0;

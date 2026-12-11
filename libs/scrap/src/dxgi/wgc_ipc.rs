@@ -135,7 +135,9 @@ const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\rustdesk_wgc_";
 const HELPER_CONNECT_TIMEOUT_MS: u64 = 2500;
 const HELPER_SHUTDOWN_GRACE_MS: DWORD = 1500;
 const FIRST_FRAME_MIN_WAIT_MS: u64 = 250;
-const GPU_FENCE_TIMEOUT_MS: u64 = 150;
+// Match hwcodec's 1000ms D3D11_QUERY_EVENT timeout (still half of Windows' 2s TDR)
+// so transient GPU clock/mode transitions (removed=0x0) do not falsely tear down WGC IPC.
+const GPU_FENCE_TIMEOUT_MS: u64 = 1000;
 const MAX_ERR_MSG_LEN: usize = 256;
 const WGC_BACKOFF_SCHEDULE_SECS: [u64; 4] = [30, 60, 120, 300];
 const WGC_BACKOFF_LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -1599,12 +1601,18 @@ unsafe fn gpu_fence_wait(
     let deadline = start + Duration::from_millis(GPU_FENCE_TIMEOUT_MS);
     let mut done: BOOL = FALSE;
     let mut fast_spins: u32 = 0;
+    let mut allow_flush = false;
     loop {
+        let get_data_flags = if allow_flush {
+            0
+        } else {
+            D3D11_ASYNC_GETDATA_DONOTFLUSH
+        };
         let hr = (*context).GetData(
             async_obj,
             &mut done as *mut BOOL as *mut c_void,
             mem::size_of::<BOOL>() as UINT,
-            D3D11_ASYNC_GETDATA_DONOTFLUSH,
+            get_data_flags,
         );
         if hr == S_OK && done != FALSE {
             return Ok(());
@@ -1636,6 +1644,7 @@ unsafe fn gpu_fence_wait(
         if now < spin_until {
             let _ = (api.switch_to_thread)();
         } else {
+            allow_flush = true;
             thread::sleep(Duration::from_millis(1));
         }
     }

@@ -9,7 +9,7 @@ use hbb_common::log;
 use std::{
     env, io, mem, ptr,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -34,7 +34,11 @@ use winapi::{
             D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC,
             D3D11_USAGE_DEFAULT, IID_ID3D11Texture2D,
         },
-        libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        libloaderapi::{
+            GetModuleHandleExW, GetProcAddress, LoadLibraryExW,
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        },
         unknwnbase::IUnknown,
         winnt::HRESULT,
     },
@@ -532,6 +536,45 @@ pub(crate) fn is_default_interactive_desktop() -> bool {
     }
 }
 
+unsafe fn pin_graphics_capture_dll(factory: *mut c_void) {
+    // Windows 10 `GraphicsCapture.dll` (10.0.19041.x) can still have in-flight
+    // WinRT threadpool/callback releases executing inside its code pages when
+    // `RoUninitialize()` drops the last WinRT apartment reference and unloads
+    // the DLL, causing `BEX64 / 0xc0000005` (`GraphicsCapture.dll_unloaded`).
+    // Pin the implementing module for process lifetime to prevent premature unload.
+    static PINNED: AtomicBool = AtomicBool::new(false);
+    if PINNED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut pinned_any = false;
+    if !factory.is_null() {
+        let vtbl = (*(factory as *mut IUnknown)).lpVtbl;
+        if !vtbl.is_null() {
+            let mut hmod: HMODULE = ptr::null_mut();
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                vtbl as LPCWSTR,
+                &mut hmod,
+            ) != FALSE
+            {
+                pinned_any = true;
+            }
+        }
+    }
+    // Also pin `GraphicsCapture.dll` by name in case `factory` is a marshaled
+    // COM proxy whose vtable lives in `combase.dll`.
+    let wide: Vec<u16> = "GraphicsCapture.dll\0".encode_utf16().collect();
+    let mut hmod: HMODULE = ptr::null_mut();
+    if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, wide.as_ptr(), &mut hmod) != FALSE {
+        pinned_any = true;
+    }
+    if pinned_any {
+        PINNED.store(true, Ordering::Release);
+    } else {
+        log::debug!("Failed to pin Windows.Graphics.Capture module via GetModuleHandleExW");
+    }
+}
+
 unsafe fn get_activation_factory<T>(
     api: &WinRtApi,
     class_name: &str,
@@ -559,6 +602,9 @@ unsafe fn get_activation_factory<T>(
             io::ErrorKind::Unsupported,
             format!("RoGetActivationFactory({class_name}) failed: {hr:#x}"),
         ));
+    }
+    if class_name.starts_with("Windows.Graphics.Capture.") {
+        pin_graphics_capture_dll(out);
     }
     Ok(ComPtr(out as *mut T))
 }

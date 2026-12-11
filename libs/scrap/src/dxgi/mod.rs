@@ -197,47 +197,55 @@ impl Capturer {
             if backend_pref.should_try_wgc() {
                 let cap_w = display.width().max(0) as usize;
                 let cap_h = display.height().max(0) as usize;
-                match wgc::WgcCapturer::new(
-                    device.0,
-                    context.0,
-                    display.inner.0,
-                    display.hmonitor(),
-                    cap_w,
-                    cap_h,
-                ) {
-                    Ok(cap) => {
-                        wgc_capturer = Some(ActiveWgc::InProcess(cap));
-                    }
-                    Err(err) => {
-                        if wgc::is_default_interactive_desktop()
-                            && wgc_ipc::is_current_process_system()
-                        {
-                            let disp_name = String::from_utf16_lossy(display.name());
-                            let luid = (
-                                adapter_desc1.AdapterLuid.LowPart,
-                                adapter_desc1.AdapterLuid.HighPart,
-                            );
-                            let allow_hdr =
-                                !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
-                            match wgc_ipc::WgcIpcCapturer::new(
-                                device.0,
-                                context.0,
-                                luid,
-                                &disp_name,
-                                cap_w as u32,
-                                cap_h as u32,
-                                allow_hdr,
-                            ) {
-                                Ok(ipc_cap) => {
-                                    wgc_capturer = Some(ActiveWgc::Ipc(ipc_cap));
-                                }
-                                Err(ipc_err) => {
-                                    hbb_common::log::info!(
-                                        "WGC capture unavailable (in-process: {err}; user-helper: {ipc_err}), falling back to DXGI/GDI"
-                                    );
-                                }
+                if wgc_ipc::is_current_process_system() {
+                    // WGC cannot activate under `NT AUTHORITY\SYSTEM`; skip in-process
+                    // WinRT initialization (which loads/unloads `GraphicsCapture.dll`
+                    // inside `--server` on every capture start) and go straight to the
+                    // user-session `--wgc-helper` on the interactive `"Default"` desktop.
+                    if wgc::is_default_interactive_desktop() {
+                        let disp_name = String::from_utf16_lossy(display.name());
+                        let luid = (
+                            adapter_desc1.AdapterLuid.LowPart,
+                            adapter_desc1.AdapterLuid.HighPart,
+                        );
+                        let allow_hdr =
+                            !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
+                        match wgc_ipc::WgcIpcCapturer::new(
+                            device.0,
+                            context.0,
+                            luid,
+                            &disp_name,
+                            cap_w as u32,
+                            cap_h as u32,
+                            allow_hdr,
+                        ) {
+                            Ok(ipc_cap) => {
+                                wgc_capturer = Some(ActiveWgc::Ipc(ipc_cap));
                             }
-                        } else {
+                            Err(ipc_err) => {
+                                hbb_common::log::info!(
+                                    "WGC capture unavailable (user-helper: {ipc_err}), falling back to DXGI/GDI"
+                                );
+                            }
+                        }
+                    } else {
+                        hbb_common::log::info!(
+                            "WGC capture skipped on non-Default desktop, falling back to DXGI/GDI"
+                        );
+                    }
+                } else {
+                    match wgc::WgcCapturer::new(
+                        device.0,
+                        context.0,
+                        display.inner.0,
+                        display.hmonitor(),
+                        cap_w,
+                        cap_h,
+                    ) {
+                        Ok(cap) => {
+                            wgc_capturer = Some(ActiveWgc::InProcess(cap));
+                        }
+                        Err(err) => {
                             hbb_common::log::info!(
                                 "WGC capture unavailable ({err}), falling back to DXGI/GDI"
                             );
