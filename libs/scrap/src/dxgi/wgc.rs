@@ -17,6 +17,7 @@ use std::{
 use winapi::{
     ctypes::c_void,
     shared::{
+        dxgi::{IDXGIFactory1, DXGI_OUTPUT_DESC},
         dxgi1_2::IDXGIOutput1,
         dxgi1_6::{IDXGIOutput6, IID_IDXGIOutput6, DXGI_OUTPUT_DESC1},
         dxgiformat::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
@@ -47,6 +48,7 @@ const E_POINTER: HRESULT = 0x8000_4003u32 as HRESULT;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as HRESULT;
 const UOI_NAME: i32 = 2;
 const WGC_FRAME_POOL_BUFFERS: i32 = 2;
+const HDR_STATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 // Give DWM enough time to deliver the very first WGC frame on cold startup so
 // video_service's 3-WouldBlock `try_gdi` guard does not falsely drop to GDI.
 const FIRST_FRAME_MIN_WAIT_MS: u64 = 250;
@@ -852,6 +854,12 @@ impl Drop for RoInitGuard {
     }
 }
 
+struct HdrStateWatcher {
+    device_name: [WCHAR; 32],
+    factory: ComPtr<IDXGIFactory1>,
+    last_checked: Instant,
+}
+
 pub struct WgcCapturer {
     // Field drop order is enforced explicitly in `Drop::drop` before releasing
     // COM/WinRT initialization.
@@ -864,6 +872,8 @@ pub struct WgcCapturer {
     output_textures: [ComPtr<ID3D11Texture2D>; 2],
     output_slot: usize,
     output_desc: Option<(u32, u32, DXGI_FORMAT)>,
+    output_tex_descs: Option<[D3D11_TEXTURE2D_DESC; 2]>,
+    hdr_watch: Option<HdrStateWatcher>,
     frame_arrived_token: Option<EventRegistrationToken>,
     item_closed_token: Option<EventRegistrationToken>,
     _frame_arrived_handler: ComPtr<EventHandler>,
@@ -986,8 +996,30 @@ impl WgcCapturer {
                 ));
             }
 
-            let pixel_format = if output_is_hdr(output) {
-                DXGI_FORMAT_R16G16B16A16_FLOAT
+            let mut hdr_watch = None;
+            let pixel_format = if !output.is_null()
+                && !super::hdr::UNAVAILABLE.load(Ordering::Relaxed)
+            {
+                let mut odesc: DXGI_OUTPUT_DESC = mem::zeroed();
+                if (*output).GetDesc(&mut odesc) == S_OK {
+                    let (factory, output6) = super::hdr::enumerate_output6(&odesc.DeviceName);
+                    let is_hdr = super::hdr::output_is_hdr(output6.0)
+                        .unwrap_or_else(|| output_is_hdr(output));
+                    hdr_watch = Some(HdrStateWatcher {
+                        device_name: odesc.DeviceName,
+                        factory,
+                        last_checked: Instant::now(),
+                    });
+                    if is_hdr {
+                        DXGI_FORMAT_R16G16B16A16_FLOAT
+                    } else {
+                        DXGI_FORMAT_B8G8R8A8_UNORM
+                    }
+                } else if output_is_hdr(output) {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                }
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             };
@@ -1107,6 +1139,8 @@ impl WgcCapturer {
                 output_textures: [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())],
                 output_slot: 0,
                 output_desc: None,
+                output_tex_descs: None,
+                hdr_watch,
                 frame_arrived_token: Some(frame_token),
                 item_closed_token,
                 _frame_arrived_handler: frame_arrived_handler,
@@ -1189,6 +1223,9 @@ impl WgcCapturer {
             }
         }
         self.pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        // Disable live HDR-upgrade detection after explicitly downgrading to SDR
+        // (e.g., when HDR tone-mapping failed on this GPU/monitor).
+        self.hdr_watch = None;
         Ok(())
     }
 
@@ -1196,6 +1233,36 @@ impl WgcCapturer {
         self.output_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
         self.output_slot = 0;
         self.output_desc = None;
+        self.output_tex_descs = None;
+    }
+
+    unsafe fn check_hdr_state_changed(&mut self) -> bool {
+        let Some(ref mut watch) = self.hdr_watch else {
+            return false;
+        };
+        if watch.last_checked.elapsed() < HDR_STATE_CHECK_INTERVAL {
+            return false;
+        }
+        watch.last_checked = Instant::now();
+        if !watch.factory.is_null() && (*watch.factory.0).IsCurrent() != FALSE {
+            return false;
+        }
+        let (factory, output6) = super::hdr::enumerate_output6(&watch.device_name);
+        if !factory.is_null() {
+            watch.factory = factory;
+        } else {
+            watch.factory = ComPtr(ptr::null_mut());
+        }
+        if let Some(is_hdr) = super::hdr::output_is_hdr(output6.0) {
+            let currently_hdr = self.pixel_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if is_hdr != currently_hdr {
+                log::info!(
+                    "WGC detected live HDR state change ({currently_hdr} -> {is_hdr}); requesting capture refresh"
+                );
+                return true;
+            }
+        }
+        false
     }
 
     unsafe fn check_device_removed(&self) -> io::Result<()> {
@@ -1220,18 +1287,37 @@ impl WgcCapturer {
         Ok(())
     }
 
-    /// Acquires the newest available WGC frame, copies it into a persistent
-    /// owned `ID3D11Texture2D`, and immediately closes the WGC frame so DWM
-    /// never stalls or leaks handles.
-    pub fn acquire_texture(
+    /// Acquires the newest available WGC frame, copies it directly into a
+    /// caller-supplied `ID3D11Texture2D` (used by `--wgc-helper` to copy straight
+    /// into its shared ring without allocating intermediate helper VRAM textures),
+    /// and immediately closes the WGC frame so DWM never stalls or leaks handles.
+    ///
+    /// Returns `io::ErrorKind::InvalidData` when display size, pixel format, or
+    /// live HDR state changed (benign topology/mode transition), `WouldBlock` on
+    /// timeout, or `ConnectionReset` on item close / device removal.
+    pub(crate) fn acquire_frame_into(
         &mut self,
         timeout_ms: UINT,
-    ) -> io::Result<(*mut ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
+        dest_tex: *mut ID3D11Texture2D,
+        flush: bool,
+    ) -> io::Result<D3D11_TEXTURE2D_DESC> {
+        if dest_tex.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WGC acquire_frame_into requires non-null destination texture",
+            ));
+        }
         unsafe {
             self.check_device_removed()?;
             if self.signal.is_closed() {
                 log::info!("WGC capture item closed");
                 return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            if self.check_hdr_state_changed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WGC display HDR state changed",
+                ));
             }
 
             let wait_ms = if self.received_first_frame {
@@ -1250,6 +1336,12 @@ impl WgcCapturer {
                 }
                 if !self.signal.wait_until(deadline)? {
                     self.check_device_removed()?;
+                    if self.check_hdr_state_changed() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "WGC display HDR state changed",
+                        ));
+                    }
                     if let Some(latest) = self.try_take_latest_frame()? {
                         break latest;
                     }
@@ -1270,33 +1362,17 @@ impl WgcCapturer {
 
             if content_size != self.pool_size {
                 close_and_release_frame(frame);
-                if content_size.width as u32 != self.expected_width
-                    || content_size.height as u32 != self.expected_height
-                {
-                    log::info!(
-                        "WGC content size changed: {}x{} -> {}x{}, requesting capture refresh",
-                        self.expected_width,
-                        self.expected_height,
-                        content_size.width,
-                        content_size.height
-                    );
-                    return Err(io::ErrorKind::ConnectionReset.into());
-                }
-                self.drain_and_discard_frames();
-                self.clear_output_textures();
-                let hr_recreate = ((*(*self.frame_pool.0).lp_vtbl).recreate)(
-                    self.frame_pool.0,
-                    self.winrt_device.0,
-                    self.pixel_format as i32,
-                    WGC_FRAME_POOL_BUFFERS,
-                    content_size,
+                log::info!(
+                    "WGC content size changed: {}x{} -> {}x{}, requesting capture refresh",
+                    self.expected_width,
+                    self.expected_height,
+                    content_size.width,
+                    content_size.height
                 );
-                if hr_recreate != S_OK {
-                    log::warn!("WGC Recreate failed: hr={hr_recreate:#x}");
-                    return Err(io::ErrorKind::ConnectionReset.into());
-                }
-                self.pool_size = content_size;
-                return Err(io::ErrorKind::WouldBlock.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WGC content size changed",
+                ));
             }
 
             let mut surface_ptr: *mut IUnknown = ptr::null_mut();
@@ -1352,43 +1428,33 @@ impl WgcCapturer {
                 || content_size.height as u32 != self.expected_height
                 || src_desc.Width != self.expected_width
                 || src_desc.Height != self.expected_height
+                || src_desc.Format != self.pixel_format
             {
                 drop(src_tex);
                 drop(access);
                 drop(surface);
                 close_and_release_frame(frame);
                 log::info!(
-                    "WGC frame size mismatch: expected={}x{}, content={}x{}, tex={}x{}, requesting capture refresh",
+                    "WGC frame geometry/format mismatch: expected={}x{} fmt={}, content={}x{}, tex={}x{} fmt={}, requesting capture refresh",
                     self.expected_width,
                     self.expected_height,
+                    self.pixel_format,
                     content_size.width,
                     content_size.height,
                     src_desc.Width,
-                    src_desc.Height
+                    src_desc.Height,
+                    src_desc.Format
                 );
-                return Err(io::ErrorKind::ConnectionReset.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WGC frame geometry or format changed",
+                ));
             }
 
-            let ensure_res =
-                self.ensure_output_textures(self.expected_width, self.expected_height, src_desc.Format);
-            if let Err(err) = ensure_res {
-                drop(src_tex);
-                drop(access);
-                drop(surface);
-                close_and_release_frame(frame);
-                return Err(err);
+            (*self.context.0).CopyResource(dest_tex as *mut _, src_tex.0 as *mut _);
+            if flush {
+                (*self.context.0).Flush();
             }
-
-            let slot = self.output_slot;
-            self.output_slot ^= 1;
-            let out_tex = self.output_textures[slot].0;
-            (*self.context.0).CopyResource(out_tex as *mut _, src_tex.0 as *mut _);
-            // Flush immediately so downstream VRAM encoders opening the shared handle
-            // on an independent D3D11 device observe the submitted copy.
-            (*self.context.0).Flush();
-
-            let mut out_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
-            (*out_tex).GetDesc(&mut out_desc);
 
             // Release every reference tied to the WGC swapchain slot before returning.
             drop(src_tex);
@@ -1397,7 +1463,43 @@ impl WgcCapturer {
             close_and_release_frame(frame);
 
             self.received_first_frame = true;
-            Ok((out_tex, out_desc))
+            Ok(src_desc)
+        }
+    }
+
+    /// Acquires the newest available WGC frame, copies it into a persistent
+    /// owned `ID3D11Texture2D`, and immediately closes the WGC frame so DWM
+    /// never stalls or leaks handles.
+    pub fn acquire_texture(
+        &mut self,
+        timeout_ms: UINT,
+    ) -> io::Result<(*mut ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
+        unsafe {
+            self.ensure_output_textures(
+                self.expected_width,
+                self.expected_height,
+                self.pixel_format,
+            )?;
+            let slot = self.output_slot;
+            let out_tex = self.output_textures[slot].0;
+            match self.acquire_frame_into(timeout_ms, out_tex, true) {
+                Ok(_) => {
+                    self.output_slot = slot ^ 1;
+                    let out_desc = match self.output_tex_descs {
+                        Some(descs) => descs[slot],
+                        None => {
+                            let mut d: D3D11_TEXTURE2D_DESC = mem::zeroed();
+                            (*out_tex).GetDesc(&mut d);
+                            d
+                        }
+                    };
+                    Ok((out_tex, out_desc))
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    Err(io::ErrorKind::ConnectionReset.into())
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 
@@ -1468,6 +1570,9 @@ impl WgcCapturer {
             let mut tex: *mut ID3D11Texture2D = ptr::null_mut();
             let mut hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
             if hr != S_OK || tex.is_null() {
+                log::warn!(
+                    "WGC CreateTexture2D({width}x{height}, fmt={format}) with MISC_SHARED failed (hr={hr:#x}); falling back to non-shared texture"
+                );
                 desc.MiscFlags = 0;
                 tex = ptr::null_mut();
                 hr = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut tex);
@@ -1481,9 +1586,13 @@ impl WgcCapturer {
             }
             *slot = ComPtr(tex);
         }
+        let mut actual_descs: [D3D11_TEXTURE2D_DESC; 2] = [mem::zeroed(), mem::zeroed()];
+        (*created[0].0).GetDesc(&mut actual_descs[0]);
+        (*created[1].0).GetDesc(&mut actual_descs[1]);
         self.output_textures = created;
         self.output_slot = 0;
         self.output_desc = Some((width, height, format));
+        self.output_tex_descs = Some(actual_descs);
         Ok(())
     }
 }
@@ -1512,6 +1621,7 @@ impl Drop for WgcCapturer {
                 self.item = ComPtr(ptr::null_mut());
             }
             self.clear_output_textures();
+            self.hdr_watch = None;
             self.winrt_device = ComPtr(ptr::null_mut());
             self.context = ComPtr(ptr::null_mut());
             self.device = ComPtr(ptr::null_mut());

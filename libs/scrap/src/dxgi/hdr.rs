@@ -96,12 +96,14 @@ pub struct HdrToSdr {
     vs: ComPtr<ID3D11VertexShader>,
     ps: ComPtr<ID3D11PixelShader>,
     params: ComPtr<ID3D11Buffer>,
-    target: ComPtr<ID3D11Texture2D>,
-    rtv: ComPtr<ID3D11RenderTargetView>,
-    srv: ComPtr<ID3D11ShaderResourceView>,
-    // Texture `srv` was created for. The view keeps it alive, so the address
-    // cannot be recycled behind our back.
-    srv_source: *mut ID3D11Texture2D,
+    targets: [ComPtr<ID3D11Texture2D>; 2],
+    rtvs: [ComPtr<ID3D11RenderTargetView>; 2],
+    target_slot: usize,
+    // 2-slot SRV cache eliminates per-frame CreateShaderResourceView churn on
+    // ping-pong WGC textures. Only used for persistent WGC textures so DXGI
+    // Desktop Duplication textures are never retained across ReleaseFrame().
+    srv_cache: [(ComPtr<ID3D11ShaderResourceView>, *mut ID3D11Texture2D); 2],
+    srv_next: usize,
     width: u32,
     height: u32,
     device_name: [WCHAR; 32],
@@ -208,10 +210,14 @@ impl HdrToSdr {
                 vs,
                 ps,
                 params,
-                target: ComPtr(ptr::null_mut()),
-                rtv: ComPtr(ptr::null_mut()),
-                srv: ComPtr(ptr::null_mut()),
-                srv_source: ptr::null_mut(),
+                targets: [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())],
+                rtvs: [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())],
+                target_slot: 0,
+                srv_cache: [
+                    (ComPtr(ptr::null_mut()), ptr::null_mut()),
+                    (ComPtr(ptr::null_mut()), ptr::null_mut()),
+                ],
+                srv_next: 0,
                 width: 0,
                 height: 0,
                 device_name: *device_name,
@@ -224,22 +230,44 @@ impl HdrToSdr {
         }
     }
 
-    /// Renders `source` (R16G16B16A16_FLOAT) into an owned B8G8R8A8_UNORM
-    /// texture of the same size and returns it. The texture stays valid until
-    /// the next call.
+    /// Renders `source` (R16G16B16A16_FLOAT) into a double-buffered owned
+    /// B8G8R8A8_UNORM texture of the same size and returns it.
+    ///
+    /// Pass `cache_srv = true` only for persistent ping-pong textures (WGC);
+    /// pass `false` for DXGI Desktop Duplication surfaces so no COM ref is
+    /// retained across `ReleaseFrame()`. Pass `flush_for_shared = true` when
+    /// handing the returned shared texture to an independent encoder device.
     pub fn convert(
         &mut self,
         source: *mut ID3D11Texture2D,
         desc: &D3D11_TEXTURE2D_DESC,
+        cache_srv: bool,
+        flush_for_shared: bool,
     ) -> io::Result<*mut ID3D11Texture2D> {
         unsafe {
             self.refresh_output_state();
-            self.ensure_target(desc.Width, desc.Height)?;
-            self.ensure_source_view(source)?;
+            self.ensure_targets(desc.Width, desc.Height)?;
+            let transient_srv;
+            let srv = if cache_srv {
+                self.ensure_source_view(source)?
+            } else {
+                let mut raw = ptr::null_mut();
+                check(
+                    (*self.device.0).CreateShaderResourceView(
+                        source as *mut _,
+                        ptr::null(),
+                        &mut raw,
+                    ),
+                    "CreateShaderResourceView",
+                )?;
+                transient_srv = ComPtr(raw);
+                transient_srv.0
+            };
 
+            let slot = self.target_slot;
+            self.target_slot ^= 1;
             let ctx = self.context.0;
-            let rtv = self.rtv.0;
-            let srv = self.srv.0;
+            let rtv = self.rtvs[slot].0;
             let params = self.params.0;
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -267,12 +295,21 @@ impl HdrToSdr {
             let no_srv: *mut ID3D11ShaderResourceView = ptr::null_mut();
             (*ctx).PSSetShaderResources(0, 1, &no_srv);
             (*ctx).OMSetRenderTargets(0, ptr::null(), ptr::null_mut());
-            Ok(self.target.0)
+            if flush_for_shared {
+                // Flush so cross-device VRAM encoders opening the shared target
+                // immediately observe the rendered SDR frame.
+                (*ctx).Flush();
+            }
+            Ok(self.targets[slot].0)
         }
     }
 
-    unsafe fn ensure_target(&mut self, width: u32, height: u32) -> io::Result<()> {
-        if !self.target.is_null() && self.width == width && self.height == height {
+    unsafe fn ensure_targets(&mut self, width: u32, height: u32) -> io::Result<()> {
+        if !self.targets[0].is_null()
+            && !self.targets[1].is_null()
+            && self.width == width
+            && self.height == height
+        {
             return Ok(());
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -290,36 +327,51 @@ impl HdrToSdr {
             CPUAccessFlags: 0,
             MiscFlags: D3D11_RESOURCE_MISC_SHARED,
         };
-        let mut target = ptr::null_mut();
-        check(
-            (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut target),
-            "CreateTexture2D",
-        )?;
-        let target = ComPtr(target);
-        let mut rtv = ptr::null_mut();
-        check(
-            (*self.device.0).CreateRenderTargetView(target.0 as *mut _, ptr::null(), &mut rtv),
-            "CreateRenderTargetView",
-        )?;
-        self.rtv = ComPtr(rtv);
-        self.target = target;
+        let mut new_targets: [ComPtr<ID3D11Texture2D>; 2] =
+            [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        let mut new_rtvs: [ComPtr<ID3D11RenderTargetView>; 2] =
+            [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        for i in 0..2 {
+            let mut target = ptr::null_mut();
+            check(
+                (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut target),
+                "CreateTexture2D",
+            )?;
+            let target = ComPtr(target);
+            let mut rtv = ptr::null_mut();
+            check(
+                (*self.device.0).CreateRenderTargetView(target.0 as *mut _, ptr::null(), &mut rtv),
+                "CreateRenderTargetView",
+            )?;
+            new_targets[i] = target;
+            new_rtvs[i] = ComPtr(rtv);
+        }
+        self.rtvs = new_rtvs;
+        self.targets = new_targets;
+        self.target_slot = 0;
         self.width = width;
         self.height = height;
         Ok(())
     }
 
-    unsafe fn ensure_source_view(&mut self, source: *mut ID3D11Texture2D) -> io::Result<()> {
-        if !self.srv.is_null() && self.srv_source == source {
-            return Ok(());
+    unsafe fn ensure_source_view(
+        &mut self,
+        source: *mut ID3D11Texture2D,
+    ) -> io::Result<*mut ID3D11ShaderResourceView> {
+        for (srv, cached_src) in &self.srv_cache {
+            if !srv.is_null() && *cached_src == source {
+                return Ok(srv.0);
+            }
         }
         let mut srv = ptr::null_mut();
         check(
             (*self.device.0).CreateShaderResourceView(source as *mut _, ptr::null(), &mut srv),
             "CreateShaderResourceView",
         )?;
-        self.srv = ComPtr(srv);
-        self.srv_source = source;
-        Ok(())
+        let slot = self.srv_next;
+        self.srv_next = (slot + 1) % self.srv_cache.len();
+        self.srv_cache[slot] = (ComPtr(srv), source);
+        Ok(self.srv_cache[slot].0 .0)
     }
 
     // Advanced Color state is dynamic: HDR can be switched on or off, or a WCG
@@ -391,7 +443,7 @@ fn params_data(sdr_white_level: Option<u32>) -> [f32; 4] {
 // or, since Windows 11 22H2, Advanced Color SDR (display-referred), and only
 // IDXGIOutput6 (Windows 10 1703) tells them apart. `None` when it cannot be
 // read right now.
-unsafe fn output_is_hdr(output6: *mut IDXGIOutput6) -> Option<bool> {
+pub(crate) unsafe fn output_is_hdr(output6: *mut IDXGIOutput6) -> Option<bool> {
     if output6.is_null() {
         return None;
     }
@@ -417,7 +469,7 @@ unsafe fn query_output6(object: *mut IUnknown) -> ComPtr<IDXGIOutput6> {
 // by its GDI name because the outputs of a stale factory keep stale descriptions.
 // Returns both or neither: a non-null factory guarantees the output came from
 // its topology, so a caller that sees a null factory knows to enumerate again.
-unsafe fn enumerate_output6(
+pub(crate) unsafe fn enumerate_output6(
     device_name: &[WCHAR; 32],
 ) -> (ComPtr<IDXGIFactory1>, ComPtr<IDXGIOutput6>) {
     let mut factory: *mut c_void = ptr::null_mut();

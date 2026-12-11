@@ -69,7 +69,9 @@ mod static_refresh;
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
 #[cfg(windows)]
-const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
+// 30s window catches 5s-cadence ACCESS_LOST loops (e.g., WGC helper timeout + DXGI reset)
+// that previously outlived the 10s window and reset attempts before reaching GDI fallback.
+const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
 
@@ -649,6 +651,10 @@ fn run(vs: VideoService) -> ResultType<()> {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
     }
+    #[cfg(all(windows, feature = "vram"))]
+    if !c.is_gdi() {
+        VRamEncoder::set_fallback_gdi(sp.name(), false);
+    }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
@@ -792,6 +798,16 @@ fn run(vs: VideoService) -> ResultType<()> {
             VRamEncoder::set_fallback_gdi(sp.name(), true);
             bail!("SWITCH");
         }
+        #[cfg(windows)]
+        if vs.source.is_monitor()
+            && c.is_gdi()
+            && scrap::codec::enable_directx_capture()
+            && last_check_displays.elapsed().as_millis() > 1000
+            && c.should_retry_wgc_after_gdi()
+        {
+            log::info!("WGC IPC cooldown expired on GDI fallback; re-entering video loop to recover WGC + hardware encoder");
+            return Ok(());
+        }
         if vs.source.is_monitor() {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
         }
@@ -906,12 +922,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .unwrap_or(true)
                 {
                     if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
+                        // Healthy WGC may take longer to deliver its first frame on a static
+                        // desktop; extend grace to 20 cycles (~5s) while keeping a finite
+                        // upper bound so a silently stalled WGC session still falls back to GDI.
+                        let gdi_limit = if try_gdi > 3 && c.is_wgc_healthy() {
+                            20
+                        } else {
+                            3
+                        };
+                        if try_gdi > gdi_limit {
                             c.set_gdi();
                             try_gdi = 0;
                             log::info!("No image, fall back to gdi");
+                        } else {
+                            try_gdi += 1;
                         }
-                        try_gdi += 1;
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -964,18 +989,17 @@ fn run(vs: VideoService) -> ResultType<()> {
                 )?;
             }
             Err(err) => {
+                // Check legitimate display/resolution changes first so they do not
+                // consume DXGI recovery attempts or trigger premature GDI fallback.
+                if vs.source.is_monitor() {
+                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                }
                 #[cfg(windows)]
-                // The display-change check can restart capture before error handling below.
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
                     dxgi_recovery_state.lock().unwrap().next_attempt()
                 } else {
                     None
                 };
-                // This check may be redundant, but it is better to be safe.
-                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-                if vs.source.is_monitor() {
-                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
-                }
 
                 #[cfg(windows)]
                 if !c.is_gdi() {

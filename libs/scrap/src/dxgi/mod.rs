@@ -96,6 +96,7 @@ pub struct Capturer {
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
     staging_texture: ComPtr<ID3D11Texture2D>,
+    staging_surface: ComPtr<IDXGISurface>,
     staging_desc: Option<(u32, u32, DXGI_FORMAT)>,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
@@ -159,8 +160,7 @@ impl Capturer {
         let backend_pref = wgc::CaptureBackendPreference::from_env();
         let force_gdi = display.gdi
             || backend_pref == wgc::CaptureBackendPreference::Gdi
-            || (backend_pref == wgc::CaptureBackendPreference::Auto
-                && !crate::codec::enable_directx_capture());
+            || !crate::codec::enable_directx_capture();
 
         let mut res = if force_gdi {
             wrap_hresult(1)
@@ -264,7 +264,18 @@ impl Capturer {
                 (*duplication).GetDesc(&mut desc);
             }
         }
-        let rotate = Self::create_rotations(device.0, context.0, &display);
+        let rotate = if !duplication.is_null() {
+            Self::create_rotations(device.0, context.0, &display)
+        } else {
+            Rotate {
+                video_context: ComPtr(ptr::null_mut()),
+                video_device: ComPtr(ptr::null_mut()),
+                video_processor_enum: ComPtr(ptr::null_mut()),
+                video_processor: ComPtr(ptr::null_mut()),
+                texture: ComPtr(ptr::null_mut()),
+                texture_desc: None,
+            }
+        };
 
         Ok(Capturer {
             device,
@@ -275,6 +286,7 @@ impl Capturer {
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
             surface: ComPtr(ptr::null_mut()),
             staging_texture: ComPtr(ptr::null_mut()),
+            staging_surface: ComPtr(ptr::null_mut()),
             staging_desc: None,
             texture: ComPtr(ptr::null_mut()),
             width: display.width().max(0) as usize,
@@ -334,6 +346,8 @@ impl Capturer {
         &mut self,
         source: *mut ID3D11Texture2D,
         desc: &D3D11_TEXTURE2D_DESC,
+        cache_srv: bool,
+        flush_for_shared: bool,
     ) -> io::Result<*mut ID3D11Texture2D> {
         if self.hdr.is_none() {
             match hdr::HdrToSdr::new(
@@ -347,7 +361,7 @@ impl Capturer {
             }
         }
         let converted = match self.hdr.as_mut() {
-            Some(hdr) => hdr.convert(source, desc),
+            Some(hdr) => hdr.convert(source, desc, cache_srv, flush_for_shared),
             None => Err(io::Error::new(io::ErrorKind::Other, "no tone-map")),
         };
         match converted {
@@ -533,17 +547,67 @@ impl Capturer {
         self.gdi_capturer.is_some()
     }
 
+    pub fn is_wgc_healthy(&mut self) -> bool {
+        if self.is_gdi() {
+            return false;
+        }
+        match self.wgc.as_mut() {
+            Some(wgc) => wgc.probe_health().is_ok(),
+            None => false,
+        }
+    }
+
+    fn clear_rotate(&mut self) {
+        self.rotate = Rotate {
+            video_context: ComPtr(ptr::null_mut()),
+            video_device: ComPtr(ptr::null_mut()),
+            video_processor_enum: ComPtr(ptr::null_mut()),
+            video_processor: ComPtr(ptr::null_mut()),
+            texture: ComPtr(ptr::null_mut()),
+            texture_desc: None,
+        };
+    }
+
+    fn flush_d3d_context(&self) {
+        unsafe {
+            if !self.context.is_null() {
+                (*self.context.0).ClearState();
+                (*self.context.0).Flush();
+            }
+        }
+    }
+
+    pub fn should_retry_wgc_after_gdi(&self) -> bool {
+        if !self.is_gdi() || self.display.gdi || self.device.is_null() {
+            return false;
+        }
+        if !wgc::CaptureBackendPreference::from_env().should_try_wgc() {
+            return false;
+        }
+        if !wgc::is_default_interactive_desktop() {
+            return false;
+        }
+        let disp_name = String::from_utf16_lossy(self.display.name());
+        wgc_ipc::wgc_ipc_cooldown_expired_and_ready(&disp_name)
+    }
+
     pub fn set_gdi(&mut self) -> bool {
         let gdi = self.display.create_gdi();
         if gdi.is_some() {
             let _ = self.release_frame();
             self.hdr = None;
+            self.clear_rotate();
+            self.staging_surface = ComPtr(ptr::null_mut());
             self.staging_texture = ComPtr(ptr::null_mut());
             self.staging_desc = None;
             self.surface = ComPtr(ptr::null_mut());
             self.texture = ComPtr(ptr::null_mut());
             self.duplication = ComPtr(ptr::null_mut());
+            if let Some(ActiveWgc::Ipc(ref mut ipc)) = self.wgc {
+                ipc.note_gdi_fallback();
+            }
             self.wgc = None;
+            self.flush_d3d_context();
             self.gdi_capturer = gdi;
         }
         self.is_gdi()
@@ -626,7 +690,10 @@ impl Capturer {
         desc: &D3D11_TEXTURE2D_DESC,
     ) -> io::Result<*mut IDXGISurface> {
         let key = (desc.Width, desc.Height, desc.Format);
-        if self.staging_texture.is_null() || self.staging_desc != Some(key) {
+        if self.staging_texture.is_null()
+            || self.staging_surface.is_null()
+            || self.staging_desc != Some(key)
+        {
             let mut staging_desc = *desc;
             staging_desc.Usage = D3D11_USAGE_STAGING;
             staging_desc.BindFlags = 0;
@@ -645,25 +712,28 @@ impl Capturer {
                     "CreateTexture2D returned null staging texture",
                 ));
             }
-            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-            self.staging_texture = ComPtr(readable);
+            let readable = ComPtr(readable);
+            (*readable.0).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+
+            let mut surface: *mut IDXGISurface = ptr::null_mut();
+            wrap_hresult((*readable.0).QueryInterface(
+                &IID_IDXGISurface,
+                &mut surface as *mut *mut _ as *mut *mut _,
+            ))?;
+            if surface.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "QueryInterface(IDXGISurface) returned null",
+                ));
+            }
+            self.staging_surface = ComPtr(surface);
+            self.staging_texture = readable;
             self.staging_desc = Some(key);
         }
 
         (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);
-
-        let mut surface: *mut IDXGISurface = ptr::null_mut();
-        wrap_hresult((*self.staging_texture.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
-        ))?;
-        if surface.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "QueryInterface(IDXGISurface) returned null",
-            ));
-        }
-        Ok(surface)
+        (*self.staging_surface.0).AddRef();
+        Ok(self.staging_surface.0)
     }
 
     // copy from GPU memory to system memory
@@ -686,7 +756,7 @@ impl Capturer {
 
         let mut source = texture.0;
         if texture_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            source = self.tonemap(texture.0, &texture_desc)?;
+            source = self.tonemap(texture.0, &texture_desc, false, false)?;
             (*source).GetDesc(&mut texture_desc);
         }
 
@@ -734,7 +804,7 @@ impl Capturer {
                     };
                     let mut source = src_tex;
                     if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                        source = self.tonemap(src_tex, &desc)?;
+                        source = self.tonemap(src_tex, &desc, true, false)?;
                         (*source).GetDesc(&mut desc);
                     }
                     if desc.Width as usize != self.width || desc.Height as usize != self.height {
@@ -809,7 +879,7 @@ impl Capturer {
                     None => return Err(io::ErrorKind::AddrNotAvailable.into()),
                 };
                 let delivered = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                    let converted = self.tonemap(src_tex, &desc)?;
+                    let converted = self.tonemap(src_tex, &desc, true, true)?;
                     (*converted).GetDesc(&mut desc);
                     converted
                 } else {
@@ -817,6 +887,9 @@ impl Capturer {
                 };
                 if desc.Width as usize != self.width || desc.Height as usize != self.height {
                     return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) == 0 {
+                    return Err(io::ErrorKind::Unsupported.into());
                 }
                 (*delivered).AddRef();
                 self.texture = ComPtr(delivered);
@@ -856,7 +929,7 @@ impl Capturer {
             let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
             (*self.texture.0).GetDesc(&mut frame_desc);
             if frame_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                let converted = self.tonemap(self.texture.0, &frame_desc)?;
+                let converted = self.tonemap(self.texture.0, &frame_desc, false, true)?;
                 (*converted).AddRef();
                 self.texture = ComPtr(converted);
             }
@@ -889,6 +962,9 @@ impl Capturer {
                     let mut hr =
                         (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut rotated_texture);
                     if hr != S_OK || rotated_texture.is_null() {
+                        hbb_common::log::warn!(
+                            "DXGI rotate CreateTexture2D with MISC_SHARED failed (hr={hr:#x}); falling back to non-shared texture"
+                        );
                         desc.MiscFlags = 0;
                         rotated_texture = ptr::null_mut();
                         hr = (*self.device.0).CreateTexture2D(
@@ -1023,11 +1099,14 @@ impl Drop for Capturer {
             eprintln!("DXGI frame cleanup failed: {err}");
         }
         self.hdr = None;
+        self.clear_rotate();
+        self.staging_surface = ComPtr(ptr::null_mut());
         self.staging_texture = ComPtr(ptr::null_mut());
         self.surface = ComPtr(ptr::null_mut());
         self.texture = ComPtr(ptr::null_mut());
         self.duplication = ComPtr(ptr::null_mut());
         self.wgc = None;
+        self.flush_d3d_context();
     }
 }
 

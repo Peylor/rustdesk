@@ -18,7 +18,9 @@ use super::{
 };
 use hbb_common::log;
 use std::{
-    env, io, mem, ptr,
+    env,
+    fmt::Write,
+    io, mem, ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock,
@@ -86,17 +88,28 @@ const TOKEN_PRIMARY: i32 = 1;
 const MAXIMUM_ALLOWED: DWORD = 0x0200_0000;
 const ERROR_BROKEN_PIPE: DWORD = 109;
 const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
+const ERROR_MORE_DATA: DWORD = 234;
 const ERROR_PIPE_CONNECTED: DWORD = 535;
 const ERROR_IO_PENDING: DWORD = 997;
 const ERROR_NO_TOKEN: DWORD = 1008;
 const WAIT_OBJECT_0: DWORD = 0;
 const WAIT_TIMEOUT: DWORD = 258;
+const INFINITE: DWORD = 0xFFFF_FFFF;
 const S_FALSE_HR: i32 = 1;
 const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005u32 as HRESULT;
 const DXGI_ERROR_DEVICE_RESET: HRESULT = 0x887A_0007u32 as HRESULT;
 const TOKEN_USER_CLASS: DWORD = 1;
+const TOKEN_STATISTICS_CLASS: DWORD = 10;
+const TOKEN_LINKED_TOKEN_CLASS: DWORD = 19;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 0x0000_0002;
 const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+const LOCAL_SERVICE_SID: &str = "S-1-5-19";
+const NETWORK_SERVICE_SID: &str = "S-1-5-20";
+const SC_MANAGER_ENUMERATE_SERVICE: DWORD = 0x0004;
+const SC_ENUM_PROCESS_INFO: DWORD = 0;
+const SERVICE_WIN32: DWORD = 0x0000_0030;
+const SERVICE_ACTIVE: DWORD = 0x0000_0001;
+const SERVICE_STOP_PENDING: DWORD = 0x0000_0003;
 const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
 const D3D11_RESOURCE_MISC_SHARED_NTHANDLE: UINT = 0x0000_0800;
 const DXGI_SHARED_RESOURCE_READ: DWORD = 0x8000_0000;
@@ -118,10 +131,14 @@ const IID_ID3D11_DEVICE1: GUID = GUID {
 };
 
 const HELPER_FLAG: &str = "--wgc-helper";
+const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\rustdesk_wgc_";
 const HELPER_CONNECT_TIMEOUT_MS: u64 = 2500;
+const HELPER_SHUTDOWN_GRACE_MS: DWORD = 1500;
 const FIRST_FRAME_MIN_WAIT_MS: u64 = 250;
 const GPU_FENCE_TIMEOUT_MS: u64 = 150;
 const MAX_ERR_MSG_LEN: usize = 256;
+const WGC_BACKOFF_SCHEDULE_SECS: [u64; 4] = [30, 60, 120, 300];
+const WGC_BACKOFF_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 // Binary wire protocol tags.
 const MSG_READY: u8 = 1;
@@ -257,6 +274,57 @@ struct TokenUser {
     user: SidAndAttributes,
 }
 
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Luid {
+    low_part: DWORD,
+    high_part: i32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct TokenStatistics {
+    token_id: Luid,
+    authentication_id: Luid,
+    expiration_time: i64,
+    token_type: DWORD,
+    impersonation_level: DWORD,
+    dynamic_charged: DWORD,
+    dynamic_available: DWORD,
+    group_count: DWORD,
+    privilege_count: DWORD,
+    modified_id: Luid,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct TokenLinkedToken {
+    linked_token: HANDLE,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct ServiceStatusProcess {
+    dw_service_type: DWORD,
+    dw_current_state: DWORD,
+    dw_controls_accepted: DWORD,
+    dw_win32_exit_code: DWORD,
+    dw_service_specific_exit_code: DWORD,
+    dw_check_point: DWORD,
+    dw_wait_hint: DWORD,
+    dw_process_id: DWORD,
+    dw_service_flags: DWORD,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct EnumServiceStatusProcessW {
+    lp_service_name: LPWSTR,
+    lp_display_name: LPWSTR,
+    service_status_process: ServiceStatusProcess,
+}
+
 // --- Dynamically Loaded Win32 APIs ---
 
 type FnCloseHandle = unsafe extern "system" fn(HANDLE) -> BOOL;
@@ -265,6 +333,7 @@ type FnGetCurrentProcessId = unsafe extern "system" fn() -> DWORD;
 type FnProcessIdToSessionId = unsafe extern "system" fn(DWORD, *mut DWORD) -> BOOL;
 type FnCreateEventW =
     unsafe extern "system" fn(*mut SecurityAttributes, BOOL, BOOL, LPCWSTR) -> HANDLE;
+type FnSetEvent = unsafe extern "system" fn(HANDLE) -> BOOL;
 type FnResetEvent = unsafe extern "system" fn(HANDLE) -> BOOL;
 type FnWaitForSingleObject = unsafe extern "system" fn(HANDLE, DWORD) -> DWORD;
 type FnWaitForMultipleObjects =
@@ -360,6 +429,20 @@ type FnCreateSharedHandle = unsafe extern "system" fn(
 ) -> HRESULT;
 type FnOpenSharedResource1 =
     unsafe extern "system" fn(*mut c_void, HANDLE, REFIID, *mut *mut c_void) -> HRESULT;
+type FnOpenScManagerW = unsafe extern "system" fn(LPCWSTR, LPCWSTR, DWORD) -> HANDLE;
+type FnEnumServicesStatusExW = unsafe extern "system" fn(
+    HANDLE,
+    DWORD,
+    DWORD,
+    DWORD,
+    *mut u8,
+    DWORD,
+    *mut DWORD,
+    *mut DWORD,
+    *mut DWORD,
+    LPCWSTR,
+) -> BOOL;
+type FnCloseServiceHandle = unsafe extern "system" fn(HANDLE) -> BOOL;
 
 #[derive(Clone, Copy)]
 struct Win32IpcApi {
@@ -370,6 +453,7 @@ struct Win32IpcApi {
     get_current_process_id: FnGetCurrentProcessId,
     process_id_to_session_id: FnProcessIdToSessionId,
     create_event_w: FnCreateEventW,
+    set_event: FnSetEvent,
     reset_event: FnResetEvent,
     wait_for_single_object: FnWaitForSingleObject,
     wait_for_multiple_objects: FnWaitForMultipleObjects,
@@ -404,6 +488,9 @@ struct Win32IpcApi {
     create_environment_block: Option<FnCreateEnvironmentBlock>,
     destroy_environment_block: Option<FnDestroyEnvironmentBlock>,
     set_dpi_awareness_context: Option<FnSetProcessDpiAwarenessContext>,
+    open_sc_manager_w: Option<FnOpenScManagerW>,
+    enum_services_status_ex_w: Option<FnEnumServicesStatusExW>,
+    close_service_handle: Option<FnCloseServiceHandle>,
 }
 
 static WIN32_IPC_API: OnceLock<Result<Win32IpcApi, String>> = OnceLock::new();
@@ -457,6 +544,7 @@ fn load_ipc_api() -> io::Result<Win32IpcApi> {
                 get_current_process_id: resolve_proc(k32, b"GetCurrentProcessId\0")?,
                 process_id_to_session_id: resolve_proc(k32, b"ProcessIdToSessionId\0")?,
                 create_event_w: resolve_proc(k32, b"CreateEventW\0")?,
+                set_event: resolve_proc(k32, b"SetEvent\0")?,
                 reset_event: resolve_proc(k32, b"ResetEvent\0")?,
                 wait_for_single_object: resolve_proc(k32, b"WaitForSingleObject\0")?,
                 wait_for_multiple_objects: resolve_proc(k32, b"WaitForMultipleObjects\0")?,
@@ -502,6 +590,9 @@ fn load_ipc_api() -> io::Result<Win32IpcApi> {
                     .and_then(|m| resolve_proc_opt(m, b"DestroyEnvironmentBlock\0")),
                 set_dpi_awareness_context: u32_mod
                     .and_then(|m| resolve_proc_opt(m, b"SetProcessDpiAwarenessContext\0")),
+                open_sc_manager_w: resolve_proc_opt(adv, b"OpenSCManagerW\0"),
+                enum_services_status_ex_w: resolve_proc_opt(adv, b"EnumServicesStatusExW\0"),
+                close_service_handle: resolve_proc_opt(adv, b"CloseServiceHandle\0"),
             })
         })
         .as_ref()
@@ -590,6 +681,77 @@ unsafe fn cancel_overlapped_safely(
     (ok, transferred)
 }
 
+unsafe fn pipe_read_some(
+    api: &Win32IpcApi,
+    pipe: HANDLE,
+    event: HANDLE,
+    buf: &mut [u8],
+    timeout_ms: u32,
+) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let _ = (api.reset_event)(event);
+    let mut ov: Overlapped = mem::zeroed();
+    ov.h_event = event;
+    let mut n: DWORD = 0;
+    let ok = (api.read_file)(
+        pipe,
+        buf.as_mut_ptr() as LPVOID,
+        buf.len() as DWORD,
+        &mut n,
+        &mut ov,
+    );
+    if ok == FALSE {
+        let err = GetLastError();
+        if err == ERROR_IO_PENDING {
+            let w = (api.wait_for_single_object)(event, timeout_ms as DWORD);
+            if w != WAIT_OBJECT_0 {
+                let (completed, transferred) = cancel_overlapped_safely(api, pipe, &mut ov);
+                if completed {
+                    if transferred == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "WGC helper pipe EOF",
+                        ));
+                    }
+                    return Ok(transferred as usize);
+                }
+                if w == WAIT_TIMEOUT {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WGC helper pipe wait failed",
+                ));
+            }
+            if (api.get_overlapped_result)(pipe, &mut ov, &mut n, FALSE) == FALSE {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("WGC pipe GetOverlappedResult(read): {}", GetLastError()),
+                ));
+            }
+        } else if err == ERROR_BROKEN_PIPE {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "WGC helper pipe closed",
+            ));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                format!("WGC pipe ReadFile failed: {err}"),
+            ));
+        }
+    }
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "WGC helper pipe EOF",
+        ));
+    }
+    Ok(n as usize)
+}
+
 unsafe fn pipe_read_exact(
     api: &Win32IpcApi,
     pipe: HANDLE,
@@ -600,9 +762,40 @@ unsafe fn pipe_read_exact(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut read_total = 0usize;
     while read_total < buf.len() {
-        let _ = (api.reset_event)(event);
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        match pipe_read_some(api, pipe, event, &mut buf[read_total..], rem) {
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if read_total == 0 {
+                    return Err(e);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WGC helper pipe read timed out mid-frame",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+unsafe fn pipe_read_exact_interruptible(
+    api: &Win32IpcApi,
+    pipe: HANDLE,
+    read_event: HANDLE,
+    stop_event: HANDLE,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let mut read_total = 0usize;
+    let wait_handles = [read_event, stop_event];
+    while read_total < buf.len() {
+        let _ = (api.reset_event)(read_event);
         let mut ov: Overlapped = mem::zeroed();
-        ov.h_event = event;
+        ov.h_event = read_event;
         let mut n: DWORD = 0;
         let ok = (api.read_file)(
             pipe,
@@ -614,29 +807,17 @@ unsafe fn pipe_read_exact(
         if ok == FALSE {
             let err = GetLastError();
             if err == ERROR_IO_PENDING {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u32::MAX as u128) as DWORD;
-                let w = (api.wait_for_single_object)(event, rem);
+                let w = (api.wait_for_multiple_objects)(
+                    2,
+                    wait_handles.as_ptr(),
+                    FALSE,
+                    INFINITE,
+                );
                 if w != WAIT_OBJECT_0 {
-                    let (completed, transferred) = cancel_overlapped_safely(api, pipe, &mut ov);
-                    if completed {
-                        if transferred == 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                "WGC helper pipe EOF",
-                            ));
-                        }
-                        read_total += transferred as usize;
-                        continue;
-                    }
-                    if read_total == 0 && w == WAIT_TIMEOUT {
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    }
+                    let _ = cancel_overlapped_safely(api, pipe, &mut ov);
                     return Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "WGC helper pipe read timed out mid-frame",
+                        io::ErrorKind::Interrupted,
+                        "WGC helper reader stopped",
                     ));
                 }
                 if (api.get_overlapped_result)(pipe, &mut ov, &mut n, FALSE) == FALSE {
@@ -838,10 +1019,11 @@ fn decode_frame_payload(payload: &[u8; FRAME_PAYLOAD_LEN]) -> FrameMsg {
 }
 
 fn encode_err(hr: i32, text: &str) -> Vec<u8> {
-    let mut bytes = text.as_bytes();
-    if bytes.len() > MAX_ERR_MSG_LEN {
-        bytes = &bytes[..MAX_ERR_MSG_LEN];
+    let mut end = text.len().min(MAX_ERR_MSG_LEN);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
     }
+    let bytes = &text.as_bytes()[..end];
     let len = bytes.len() as u16;
     let mut out = Vec::with_capacity(7 + bytes.len());
     out.push(MSG_ERR);
@@ -849,6 +1031,490 @@ fn encode_err(hr: i32, text: &str) -> Vec<u8> {
     out.extend_from_slice(&hr.to_le_bytes());
     out.extend_from_slice(bytes);
     out
+}
+
+fn closed_reason_str(code: u8) -> &'static str {
+    match code {
+        1 => "capture_closed_or_error",
+        2 => "size_or_format_changed",
+        3 => "gpu_fence_error",
+        _ => "unknown",
+    }
+}
+
+fn validate_helper_pipe_name(pipe_name: &str) -> bool {
+    match pipe_name.strip_prefix(HELPER_PIPE_PREFIX) {
+        Some(suffix) => {
+            !suffix.is_empty()
+                && suffix.len() <= 128
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        None => false,
+    }
+}
+
+fn is_system_or_service_sid(sid: &str) -> bool {
+    sid.eq_ignore_ascii_case(LOCAL_SYSTEM_SID)
+        || sid.eq_ignore_ascii_case(LOCAL_SERVICE_SID)
+        || sid.eq_ignore_ascii_case(NETWORK_SERVICE_SID)
+}
+
+// --- Anti-Avalanche Backoff & Read-Only SCM CaptureService Pre-Check ---
+
+const WGC_RECOVERY_RETRY_SECS: u64 = 15;
+const MAX_TRACKED_MONITOR_BACKOFFS: usize = 32;
+
+struct WgcIpcBackoff {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_reason: &'static str,
+    last_logged_at: Option<Instant>,
+}
+
+impl WgcIpcBackoff {
+    const fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_reason: "",
+            last_logged_at: None,
+        }
+    }
+
+    fn remaining_cooldown(&self, now: Instant) -> Option<Duration> {
+        self.cooldown_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|rem| !rem.is_zero())
+    }
+
+    fn should_log_skip(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_logged_at
+            .map(|t| now.saturating_duration_since(t) >= WGC_BACKOFF_LOG_INTERVAL)
+            .unwrap_or(true);
+        if due {
+            self.last_logged_at = Some(now);
+        }
+        due
+    }
+
+    fn record_failure(&mut self, now: Instant, reason: &'static str) -> Duration {
+        let idx = (self.consecutive_failures as usize).min(WGC_BACKOFF_SCHEDULE_SECS.len() - 1);
+        let secs = WGC_BACKOFF_SCHEDULE_SECS[idx];
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.cooldown_until = Some(now + Duration::from_secs(secs));
+        self.last_reason = reason;
+        self.last_logged_at = Some(now);
+        Duration::from_secs(secs)
+    }
+
+    fn schedule_recovery(&mut self, now: Instant, reason: &'static str) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.max(1);
+        self.cooldown_until = Some(now + Duration::from_secs(WGC_RECOVERY_RETRY_SECS));
+        self.last_reason = reason;
+        self.last_logged_at = Some(now);
+        Duration::from_secs(WGC_RECOVERY_RETRY_SECS)
+    }
+
+    fn cooldown_expired(&self, now: Instant) -> bool {
+        self.consecutive_failures > 0
+            && self
+                .cooldown_until
+                .map_or(false, |until| now >= until)
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.last_reason = "";
+        self.last_logged_at = None;
+    }
+}
+
+struct WgcIpcBackoffMap(Vec<(String, WgcIpcBackoff)>);
+
+impl WgcIpcBackoffMap {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn get(&self, device_name: &str) -> Option<&WgcIpcBackoff> {
+        self.0
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(device_name))
+            .map(|(_, v)| v)
+    }
+
+    fn get_mut(&mut self, device_name: &str) -> Option<&mut WgcIpcBackoff> {
+        self.0
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(device_name))
+            .map(|(_, v)| v)
+    }
+
+    fn get_or_insert_mut(&mut self, device_name: &str, now: Instant) -> &mut WgcIpcBackoff {
+        if let Some(pos) = self
+            .0
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(device_name))
+        {
+            return &mut self.0[pos].1;
+        }
+        if self.0.len() >= MAX_TRACKED_MONITOR_BACKOFFS {
+            if let Some(evict_pos) = self
+                .0
+                .iter()
+                .position(|(_, v)| v.remaining_cooldown(now).is_none())
+            {
+                self.0.remove(evict_pos);
+            } else {
+                self.0.remove(0);
+            }
+        }
+        self.0.push((device_name.to_string(), WgcIpcBackoff::new()));
+        let idx = self.0.len() - 1;
+        &mut self.0[idx].1
+    }
+}
+
+static WGC_IPC_BACKOFF: Mutex<WgcIpcBackoffMap> = Mutex::new(WgcIpcBackoffMap::new());
+
+fn check_wgc_ipc_cooldown(device_name: &str) -> io::Result<()> {
+    let now = Instant::now();
+    let mut guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(entry) = guard.get_mut(device_name) else {
+        return Ok(());
+    };
+    if let Some(rem) = entry.remaining_cooldown(now) {
+        let reason = entry.last_reason;
+        let fails = entry.consecutive_failures;
+        if entry.should_log_skip(now) {
+            log::warn!(
+                "WGC helper ({device_name}) in cooldown ({}s remaining after {} consecutive {}; skipping spawn)",
+                rem.as_secs().max(1),
+                fails,
+                reason
+            );
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "WGC helper ({device_name}) in backoff cooldown ({}s remaining, reason={reason})",
+                rem.as_secs().max(1)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn record_wgc_ipc_backoff(device_name: &str, reason: &'static str) -> Duration {
+    let now = Instant::now();
+    let mut guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.get_or_insert_mut(device_name, now).record_failure(now, reason)
+}
+
+fn schedule_wgc_ipc_recovery(
+    device_name: &str,
+    reason: &'static str,
+    only_if_idle: bool,
+) -> Option<Duration> {
+    let now = Instant::now();
+    let mut guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let entry = guard.get_or_insert_mut(device_name, now);
+    if only_if_idle && entry.consecutive_failures > 0 {
+        return None;
+    }
+    Some(entry.schedule_recovery(now, reason))
+}
+
+fn reset_wgc_ipc_backoff(device_name: &str) {
+    let mut guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(entry) = guard.get_mut(device_name) {
+        entry.reset();
+    }
+}
+
+fn current_wgc_ipc_failure_count(device_name: &str) -> u32 {
+    let guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard
+        .get(device_name)
+        .map_or(0, |entry| entry.consecutive_failures)
+}
+
+fn has_active_wgc_ipc_cooldown(device_name: &str) -> bool {
+    let now = Instant::now();
+    let guard = match WGC_IPC_BACKOFF.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard
+        .get(device_name)
+        .map_or(false, |entry| entry.remaining_cooldown(now).is_some())
+}
+
+/// Returns `true` iff WGC IPC for `device_name` previously entered backoff/recovery
+/// and its cooldown has now elapsed AND an interactive user session exists AND
+/// `CaptureService_*` is not currently stuck in `SERVICE_STOP_PENDING`. If still
+/// stuck or user token is transiently unavailable, defers the next check in-place
+/// and returns `false` so a GDI fallback stream keeps running with zero disruption.
+pub(crate) fn wgc_ipc_cooldown_expired_and_ready(device_name: &str) -> bool {
+    let now = Instant::now();
+    let expired = {
+        let guard = match WGC_IPC_BACKOFF.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .get(device_name)
+            .map_or(false, |entry| entry.cooldown_expired(now))
+    };
+    if !expired {
+        return false;
+    }
+    if !wgc::is_default_interactive_desktop() {
+        return false;
+    }
+    let Ok(api) = load_ipc_api() else {
+        let _ = schedule_wgc_ipc_recovery(device_name, "ipc_api_unavailable", false);
+        return false;
+    };
+    unsafe {
+        let pid = (api.get_current_process_id)();
+        let mut session_id: DWORD = 0;
+        if (api.process_id_to_session_id)(pid, &mut session_id) == FALSE || session_id == 0 {
+            let _ = schedule_wgc_ipc_recovery(device_name, "session0_unavailable", false);
+            return false;
+        }
+        let Ok(user_token) = acquire_session_user_token(&api, session_id) else {
+            let _ = schedule_wgc_ipc_recovery(device_name, "user_token_unavailable", false);
+            return false;
+        };
+        if let Some(hung_svc) = find_stop_pending_capture_service(&api, user_token.raw()) {
+            let cooldown = record_wgc_ipc_backoff(device_name, "CaptureService_STOP_PENDING");
+            log::warn!(
+                "Detected {hung_svc} still in SERVICE_STOP_PENDING on GDI recovery check ({device_name}); extending WGC backoff by {}s",
+                cooldown.as_secs()
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluates enumerated active `CaptureService*` `(name, dwCurrentState)` pairs
+/// against optional target logon LUID hex suffixes. Returns the matching hung
+/// service name if it is in `SERVICE_STOP_PENDING`.
+fn match_capture_service_stop_pending<'a>(
+    services: &[(&'a str, DWORD)],
+    target_luid_suffixes: &[String],
+) -> Option<&'a str> {
+    let capture_svcs: Vec<(&'a str, DWORD)> = services
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            name.eq_ignore_ascii_case("CaptureService")
+                || name
+                    .get(..15)
+                    .map_or(false, |p| p.eq_ignore_ascii_case("CaptureService_"))
+        })
+        .collect();
+    if capture_svcs.is_empty() {
+        return None;
+    }
+    if !target_luid_suffixes.is_empty() {
+        for &(name, state) in &capture_svcs {
+            if let Some(suffix) = name.get(15..) {
+                if target_luid_suffixes
+                    .iter()
+                    .any(|t| suffix.eq_ignore_ascii_case(t))
+                    && state == SERVICE_STOP_PENDING
+                {
+                    return Some(name);
+                }
+            } else if name.eq_ignore_ascii_case("CaptureService") && state == SERVICE_STOP_PENDING {
+                return Some(name);
+            }
+        }
+        return None;
+    }
+    if capture_svcs.len() == 1 && capture_svcs[0].1 == SERVICE_STOP_PENDING {
+        return Some(capture_svcs[0].0);
+    }
+    None
+}
+
+unsafe fn query_token_auth_luid_hex(api: &Win32IpcApi, token: HANDLE) -> Option<String> {
+    let mut stats: TokenStatistics = mem::zeroed();
+    let mut ret_len: DWORD = 0;
+    if (api.get_token_information)(
+        token,
+        TOKEN_STATISTICS_CLASS,
+        &mut stats as *mut _ as LPVOID,
+        mem::size_of::<TokenStatistics>() as DWORD,
+        &mut ret_len,
+    ) != FALSE
+    {
+        let full = ((stats.authentication_id.high_part as u32 as u64) << 32)
+            | (stats.authentication_id.low_part as u64);
+        if full != 0 {
+            return Some(format!("{full:x}"));
+        }
+    }
+    None
+}
+
+unsafe fn collect_user_luid_suffixes(api: &Win32IpcApi, user_token: HANDLE) -> Vec<String> {
+    let mut suffixes = Vec::with_capacity(2);
+    if let Some(s) = query_token_auth_luid_hex(api, user_token) {
+        suffixes.push(s);
+    }
+    let mut linked: TokenLinkedToken = mem::zeroed();
+    let mut ret_len: DWORD = 0;
+    if (api.get_token_information)(
+        user_token,
+        TOKEN_LINKED_TOKEN_CLASS,
+        &mut linked as *mut _ as LPVOID,
+        mem::size_of::<TokenLinkedToken>() as DWORD,
+        &mut ret_len,
+    ) != FALSE
+    {
+        if let Some(linked_owned) = OwnedHandle::new(linked.linked_token, api.close_handle) {
+            if let Some(s) = query_token_auth_luid_hex(api, linked_owned.raw()) {
+                if !suffixes.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                    suffixes.push(s);
+                }
+            }
+        }
+    }
+    suffixes
+}
+
+unsafe fn wide_ptr_to_string(p: LPCWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 512 && *p.add(len) != 0 {
+        len += 1;
+    }
+    Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+}
+
+/// Strictly read-only Win32 SCM pre-check (<1ms) to detect a hung
+/// `CaptureService_*` in `SERVICE_STOP_PENDING` before spawning `--wgc-helper`.
+unsafe fn find_stop_pending_capture_service(
+    api: &Win32IpcApi,
+    user_token: HANDLE,
+) -> Option<String> {
+    let (open_scm, enum_svcs, close_scm) = match (
+        api.open_sc_manager_w,
+        api.enum_services_status_ex_w,
+        api.close_service_handle,
+    ) {
+        (Some(o), Some(e), Some(c)) => (o, e, c),
+        _ => return None,
+    };
+
+    let scm_raw = open_scm(ptr::null(), ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+    let scm = OwnedHandle::new(scm_raw, close_scm)?;
+
+    let mut bytes_needed: DWORD = 0;
+    let mut services_returned: DWORD = 0;
+    let mut resume_handle: DWORD = 0;
+    let ok0 = enum_svcs(
+        scm.raw(),
+        SC_ENUM_PROCESS_INFO,
+        SERVICE_WIN32,
+        SERVICE_ACTIVE,
+        ptr::null_mut(),
+        0,
+        &mut bytes_needed,
+        &mut services_returned,
+        &mut resume_handle,
+        ptr::null(),
+    );
+    if ok0 != FALSE || GetLastError() != ERROR_MORE_DATA || bytes_needed == 0 {
+        return None;
+    }
+
+    // Allocate 8-byte aligned storage capped at EnumServicesStatusExW's 256 KB
+    // single-call limit, and page via resume_handle if ERROR_MORE_DATA is returned.
+    const MAX_SCM_BUF_BYTES: usize = 256 * 1024;
+    let alloc_bytes = (bytes_needed as usize)
+        .saturating_add(4096)
+        .min(MAX_SCM_BUF_BYTES);
+    let u64_len = (alloc_bytes + 7) / 8;
+    let mut aligned_buf: Vec<u64> = vec![0u64; u64_len];
+    let buf_byte_len = aligned_buf.len() * mem::size_of::<u64>();
+    let entry_size = mem::size_of::<EnumServiceStatusProcessW>();
+    let max_entries = buf_byte_len / entry_size;
+
+    let mut owned_names: Vec<(String, DWORD)> = Vec::new();
+    resume_handle = 0;
+    for _ in 0..16 {
+        services_returned = 0;
+        let ok1 = enum_svcs(
+            scm.raw(),
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_ACTIVE,
+            aligned_buf.as_mut_ptr() as *mut u8,
+            buf_byte_len as DWORD,
+            &mut bytes_needed,
+            &mut services_returned,
+            &mut resume_handle,
+            ptr::null(),
+        );
+        let more_data = ok1 == FALSE && GetLastError() == ERROR_MORE_DATA;
+        if ok1 == FALSE && !more_data {
+            return None;
+        }
+        let count = (services_returned as usize).min(max_entries);
+        let entries = std::slice::from_raw_parts(
+            aligned_buf.as_ptr() as *const EnumServiceStatusProcessW,
+            count,
+        );
+        for entry in entries {
+            if let Some(name) = wide_ptr_to_string(entry.lp_service_name) {
+                if name.eq_ignore_ascii_case("CaptureService")
+                    || name
+                        .get(..15)
+                        .map_or(false, |p| p.eq_ignore_ascii_case("CaptureService_"))
+                {
+                    owned_names.push((name, entry.service_status_process.dw_current_state));
+                }
+            }
+        }
+        if !more_data || resume_handle == 0 {
+            break;
+        }
+    }
+    if owned_names.is_empty() {
+        return None;
+    }
+    let target_luids = collect_user_luid_suffixes(api, user_token);
+    let borrowed: Vec<(&str, DWORD)> = owned_names
+        .iter()
+        .map(|(n, st)| (n.as_str(), *st))
+        .collect();
+    match_capture_service_stop_pending(&borrowed, &target_luids).map(|s| s.to_string())
 }
 
 // --- Cross-Device D3D11_QUERY_EVENT Fence ---
@@ -869,6 +1535,8 @@ unsafe fn create_event_query(device: *mut ID3D11Device) -> io::Result<ComPtr<ID3
     Ok(ComPtr(query))
 }
 
+const D3D11_ASYNC_GETDATA_DONOTFLUSH: UINT = 0x1;
+
 /// Ensures GPU work submitted on `context` has finished before handing a
 /// `D3D11_RESOURCE_MISC_SHARED` slot across independent D3D11 devices
 /// (critical on AMD and Intel WDDM drivers where `Flush()` alone does not fence).
@@ -882,15 +1550,16 @@ unsafe fn gpu_fence_wait(
     (*context).End(async_obj);
     (*context).Flush();
     let start = Instant::now();
-    let spin_until = start + Duration::from_millis(2);
+    let spin_until = start + Duration::from_millis(4);
     let deadline = start + Duration::from_millis(GPU_FENCE_TIMEOUT_MS);
     let mut done: BOOL = FALSE;
+    let mut fast_spins: u32 = 0;
     loop {
         let hr = (*context).GetData(
             async_obj,
             &mut done as *mut BOOL as *mut c_void,
             mem::size_of::<BOOL>() as UINT,
-            0,
+            D3D11_ASYNC_GETDATA_DONOTFLUSH,
         );
         if hr == S_OK && done != FALSE {
             return Ok(());
@@ -904,6 +1573,11 @@ unsafe fn gpu_fence_wait(
             let removed = (*device).GetDeviceRemovedReason();
             log::warn!("WGC IPC GPU fence GetData failed: hr={hr:#x}, removed={removed:#x}");
             return Err(io::ErrorKind::ConnectionReset.into());
+        }
+        if fast_spins < 32 {
+            fast_spins += 1;
+            std::hint::spin_loop();
+            continue;
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1036,18 +1710,20 @@ fn build_pipe_sddl(user_sid: &str) -> io::Result<String> {
 
 unsafe fn generate_random_hex_128(api: &Win32IpcApi) -> io::Result<String> {
     let mut bytes = [0u8; 16];
-    let ok = if let Some(bcrypt_rng) = api.bcrypt_gen_random {
-        bcrypt_rng(
+    let mut ok = false;
+    if let Some(bcrypt_rng) = api.bcrypt_gen_random {
+        ok = bcrypt_rng(
             ptr::null_mut(),
             bytes.as_mut_ptr(),
             bytes.len() as DWORD,
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        ) == 0
-    } else if let Some(rtl_rng) = api.rtl_gen_random {
-        rtl_rng(bytes.as_mut_ptr(), bytes.len() as DWORD) != 0
-    } else {
-        false
-    };
+        ) == 0;
+    }
+    if !ok {
+        if let Some(rtl_rng) = api.rtl_gen_random {
+            ok = rtl_rng(bytes.as_mut_ptr(), bytes.len() as DWORD) != 0;
+        }
+    }
     if !ok {
         return Err(io::Error::new(
             io::ErrorKind::Other,
@@ -1056,7 +1732,6 @@ unsafe fn generate_random_hex_128(api: &Win32IpcApi) -> io::Result<String> {
     }
     let mut hex = String::with_capacity(32);
     for b in bytes {
-        use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(hex)
@@ -1082,11 +1757,15 @@ unsafe fn acquire_session_user_token(
                     format!("No logged-on user in session {session_id} (ERROR_NO_TOKEN)"),
                 ));
             }
+            log::debug!(
+                "WTSQueryUserToken(session={session_id}) failed (err={err}); falling back to shell token scan"
+            );
         }
     }
 
-    // Fallback when SeTcbPrivilege is absent: duplicate explorer.exe's primary
-    // token inside the exact same session.
+    // Fallback when SeTcbPrivilege is absent: prefer explorer.exe, then
+    // session-bound interactive shell helpers (sihost.exe, taskhostw.exe) in
+    // the exact same session, rejecting any system/service SID tokens.
     let snap_raw = (api.create_toolhelp32_snapshot)(TH32CS_SNAPPROCESS, 0);
     let snap = OwnedHandle::new(snap_raw, api.close_handle).ok_or_else(|| {
         io::Error::new(
@@ -1104,7 +1783,7 @@ unsafe fn acquire_session_user_token(
         ));
     }
 
-    let mut explorer_pid: DWORD = 0;
+    let mut candidates: Vec<(u8, DWORD)> = Vec::new();
     loop {
         let len = entry
             .sz_exe_file
@@ -1112,71 +1791,106 @@ unsafe fn acquire_session_user_token(
             .position(|&c| c == 0)
             .unwrap_or(entry.sz_exe_file.len());
         let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
-        if name.eq_ignore_ascii_case("explorer.exe") {
+        let rank = if name.eq_ignore_ascii_case("explorer.exe") {
+            Some(0u8)
+        } else if name.eq_ignore_ascii_case("sihost.exe") {
+            Some(1u8)
+        } else if name.eq_ignore_ascii_case("taskhostw.exe") {
+            Some(2u8)
+        } else {
+            None
+        };
+        if let Some(prio) = rank {
             let mut proc_session: DWORD = 0;
             if (api.process_id_to_session_id)(entry.th32_process_id, &mut proc_session) != FALSE
                 && proc_session == session_id
             {
-                explorer_pid = entry.th32_process_id;
-                break;
+                candidates.push((prio, entry.th32_process_id));
             }
         }
         if (api.process32_next_w)(snap.raw(), &mut entry) == FALSE {
             break;
         }
     }
+    candidates.sort_by_key(|(prio, _)| *prio);
 
-    if explorer_pid == 0 {
+    if candidates.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("No explorer.exe in session {session_id}"),
+            format!("No interactive shell process found in session {session_id}"),
         ));
     }
 
-    let proc_h = OwnedHandle::new(
-        (api.open_process)(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, explorer_pid),
-        api.close_handle,
-    )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("OpenProcess(explorer={explorer_pid}) failed: {}", GetLastError()),
-        )
-    })?;
+    let mut last_err = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("No non-system user token obtainable in session {session_id}"),
+    );
+    for (_, cand_pid) in candidates {
+        let proc_h = match OwnedHandle::new(
+            (api.open_process)(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, cand_pid),
+            api.close_handle,
+        ) {
+            Some(h) => h,
+            None => {
+                last_err = io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("OpenProcess(pid={cand_pid}) failed: {}", GetLastError()),
+                );
+                continue;
+            }
+        };
 
-    let mut raw_tok: HANDLE = ptr::null_mut();
-    if (api.open_process_token)(
-        proc_h.raw(),
-        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
-        &mut raw_tok,
-    ) == FALSE
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("OpenProcessToken(explorer) failed: {}", GetLastError()),
-        ));
-    }
-    let src_tok = OwnedHandle::new(raw_tok, api.close_handle).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::Other, "OpenProcessToken returned null")
-    })?;
+        let mut raw_tok: HANDLE = ptr::null_mut();
+        if (api.open_process_token)(
+            proc_h.raw(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+            &mut raw_tok,
+        ) == FALSE
+        {
+            last_err = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("OpenProcessToken(pid={cand_pid}) failed: {}", GetLastError()),
+            );
+            continue;
+        }
+        let src_tok = match OwnedHandle::new(raw_tok, api.close_handle) {
+            Some(t) => t,
+            None => continue,
+        };
 
-    let mut dup_tok: HANDLE = ptr::null_mut();
-    if (api.duplicate_token_ex)(
-        src_tok.raw(),
-        MAXIMUM_ALLOWED,
-        ptr::null_mut(),
-        SECURITY_IMPERSONATION,
-        TOKEN_PRIMARY,
-        &mut dup_tok,
-    ) == FALSE
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("DuplicateTokenEx(explorer) failed: {}", GetLastError()),
-        ));
+        let mut dup_tok: HANDLE = ptr::null_mut();
+        if (api.duplicate_token_ex)(
+            src_tok.raw(),
+            MAXIMUM_ALLOWED,
+            ptr::null_mut(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut dup_tok,
+        ) == FALSE
+        {
+            last_err = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("DuplicateTokenEx(pid={cand_pid}) failed: {}", GetLastError()),
+            );
+            continue;
+        }
+        let owned = match OwnedHandle::new(dup_tok, api.close_handle) {
+            Some(t) => t,
+            None => continue,
+        };
+        match get_token_user_sid(api, owned.raw()) {
+            Ok(sid) if !is_system_or_service_sid(&sid) => return Ok(owned),
+            Ok(sid) => {
+                log::warn!(
+                    "Skipping non-interactive system/service token (pid={cand_pid}, sid={sid}) for WGC helper"
+                );
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
     }
-    OwnedHandle::new(dup_tok, api.close_handle)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "DuplicateTokenEx returned null"))
+    Err(last_err)
 }
 
 unsafe fn create_kill_on_close_job(api: &Win32IpcApi) -> io::Result<OwnedHandle> {
@@ -1313,28 +2027,33 @@ unsafe fn spawn_user_helper(
     let mut cmd_w = to_wide(&cmd_str);
     let mut desktop_w = to_wide("winsta0\\default");
 
-    let mut env_guard: Option<EnvBlock> = None;
-    let mut creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    let mut env_ptr: LPVOID = ptr::null_mut();
-    if let (Some(create_env), Some(destroy_env)) =
-        (api.create_environment_block, api.destroy_environment_block)
-    {
-        if create_env(&mut env_ptr, user_token.raw(), FALSE) != FALSE && !env_ptr.is_null() {
-            creation_flags |= CREATE_UNICODE_ENVIRONMENT;
-            env_guard = Some(EnvBlock {
-                ptr: env_ptr,
-                destroy: destroy_env,
-            });
-        } else {
-            log::warn!(
-                "CreateEnvironmentBlock failed (err={}); spawning WGC helper without user environment block",
-                GetLastError()
-            );
-            env_ptr = ptr::null_mut();
+    let (create_env, destroy_env) = match (
+        api.create_environment_block,
+        api.destroy_environment_block,
+    ) {
+        (Some(c), Some(d)) => (c, d),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CreateEnvironmentBlock unavailable; refusing to spawn WGC helper with SYSTEM environment",
+            ));
         }
-    } else {
-        log::warn!("CreateEnvironmentBlock unavailable; spawning WGC helper without user environment block");
+    };
+    let mut env_ptr: LPVOID = ptr::null_mut();
+    if create_env(&mut env_ptr, user_token.raw(), FALSE) == FALSE || env_ptr.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "CreateEnvironmentBlock failed (err={}); refusing to leak SYSTEM environment to WGC helper",
+                GetLastError()
+            ),
+        ));
     }
+    let creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    let env_guard = EnvBlock {
+        ptr: env_ptr,
+        destroy: destroy_env,
+    };
 
     let mut si: StartupInfoW = mem::zeroed();
     si.cb = mem::size_of::<StartupInfoW>() as DWORD;
@@ -1407,13 +2126,16 @@ pub struct WgcIpcCapturer {
     pipe: Option<OwnedHandle>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
-    child_process: OwnedHandle,
-    _job: OwnedHandle,
+    child_process: Option<OwnedHandle>,
+    _job: Option<OwnedHandle>,
     luid: (u32, i32),
     device_name: String,
     expected_width: u32,
     expected_height: u32,
+    attempted_acquire: bool,
     received_first_frame: bool,
+    pre_first_frame_backoff_recorded: bool,
+    gdi_fallback_noted: bool,
 }
 
 impl WgcIpcCapturer {
@@ -1443,7 +2165,45 @@ impl WgcIpcCapturer {
                 "WGC helper skipped on non-Default desktop",
             ));
         }
+        check_wgc_ipc_cooldown(device_name)?;
+        let failures_before = current_wgc_ipc_failure_count(device_name);
+        match Self::new_inner(
+            device,
+            context,
+            luid,
+            device_name,
+            width,
+            height,
+            allow_hdr,
+        ) {
+            Ok(cap) => Ok(cap),
+            Err(err) => {
+                // Always establish a fresh active cooldown if an active recovery retry
+                // failed or on any non-benign init error that did not already record one,
+                // guaranteeing `cooldown_expired` can never remain stuck true (no 1Hz respawn storm).
+                let is_benign_env = failures_before == 0
+                    && matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported);
+                if !is_benign_env && !has_active_wgc_ipc_cooldown(device_name) {
+                    let cooldown = record_wgc_ipc_backoff(device_name, "helper_init_failed");
+                    log::warn!(
+                        "WGC helper ({device_name}) init failed ({err}); backing off WGC helper for {}s",
+                        cooldown.as_secs()
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
 
+    fn new_inner(
+        device: *mut ID3D11Device,
+        context: *mut ID3D11DeviceContext,
+        luid: (u32, i32),
+        device_name: &str,
+        width: u32,
+        height: u32,
+        allow_hdr: bool,
+    ) -> io::Result<Self> {
         let api = load_ipc_api()?;
         unsafe {
             let pid = (api.get_current_process_id)();
@@ -1456,6 +2216,17 @@ impl WgcIpcCapturer {
             }
 
             let user_token = acquire_session_user_token(&api, session_id)?;
+            if let Some(hung_svc) = find_stop_pending_capture_service(&api, user_token.raw()) {
+                let cooldown = record_wgc_ipc_backoff(device_name, "CaptureService_STOP_PENDING");
+                log::warn!(
+                    "Detected {hung_svc} in SERVICE_STOP_PENDING; skipping WGC helper spawn ({device_name}) for {}s to prevent DCOM/RPC pile-up",
+                    cooldown.as_secs()
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{hung_svc} is in SERVICE_STOP_PENDING"),
+                ));
+            }
             let user_sid = get_token_user_sid(&api, user_token.raw())?;
             let pipe_sddl = build_pipe_sddl(&user_sid)?;
             let rand_suffix = generate_random_hex_128(&api)?;
@@ -1500,6 +2271,11 @@ impl WgcIpcCapturer {
                     if !connected_immediately {
                         let _ = cancel_overlapped_safely(&api, pipe.raw(), &mut connect_ov);
                     }
+                    let cooldown = record_wgc_ipc_backoff(device_name, "helper_spawn_failed");
+                    log::warn!(
+                        "WGC helper ({device_name}) spawn failed ({e}); backing off WGC helper for {}s",
+                        cooldown.as_secs()
+                    );
                     return Err(e);
                 }
             };
@@ -1514,14 +2290,14 @@ impl WgcIpcCapturer {
                 );
                 if w != WAIT_OBJECT_0 {
                     let _ = cancel_overlapped_safely(&api, pipe.raw(), &mut connect_ov);
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        if w == WAIT_OBJECT_0 + 1 {
-                            "WGC helper exited before connecting to pipe"
-                        } else {
-                            "Timed out waiting for WGC helper to connect"
-                        },
-                    ));
+                    let (reason, msg) = if w == WAIT_OBJECT_0 + 1 {
+                        ("helper_early_exit", "WGC helper exited before connecting to pipe")
+                    } else {
+                        ("helper_connect_timeout", "Timed out waiting for WGC helper to connect")
+                    };
+                    let cooldown = record_wgc_ipc_backoff(device_name, reason);
+                    log::warn!("{msg} ({device_name}); backing off WGC helper for {}s", cooldown.as_secs());
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
                 }
                 let mut dummy: DWORD = 0;
                 if (api.get_overlapped_result)(pipe.raw(), &mut connect_ov, &mut dummy, FALSE)
@@ -1548,28 +2324,58 @@ impl WgcIpcCapturer {
 
             // Read initial READY or ERR packet from helper.
             let mut tag = [0u8; 1];
-            pipe_read_exact(
+            if let Err(e) = pipe_read_exact(
                 &api,
                 pipe.raw(),
                 read_event.raw(),
                 &mut tag,
                 HELPER_CONNECT_TIMEOUT_MS as u32,
-            )?;
+            ) {
+                let reason = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                {
+                    "helper_ready_timeout"
+                } else {
+                    "helper_ready_failed"
+                };
+                let cooldown = record_wgc_ipc_backoff(device_name, reason);
+                log::warn!(
+                    "WGC helper ({device_name}) handshake read failed ({e}); backing off WGC helper for {}s",
+                    cooldown.as_secs()
+                );
+                return Err(e);
+            }
             let ready = match tag[0] {
                 MSG_READY => {
                     let mut payload = [0u8; READY_PAYLOAD_LEN];
-                    pipe_read_exact(
+                    if let Err(e) = pipe_read_exact(
                         &api,
                         pipe.raw(),
                         read_event.raw(),
                         &mut payload,
                         HELPER_CONNECT_TIMEOUT_MS as u32,
-                    )?;
+                    ) {
+                        let cooldown =
+                            record_wgc_ipc_backoff(device_name, "helper_ready_payload_failed");
+                        log::warn!(
+                            "WGC helper ({device_name}) READY payload read failed ({e}); backing off WGC helper for {}s",
+                            cooldown.as_secs()
+                        );
+                        return Err(e);
+                    }
                     decode_ready_payload(&payload)
                 }
                 MSG_ERR => {
                     let mut hdr = [0u8; 6];
-                    pipe_read_exact(&api, pipe.raw(), read_event.raw(), &mut hdr, 1000)?;
+                    if let Err(e) =
+                        pipe_read_exact(&api, pipe.raw(), read_event.raw(), &mut hdr, 1000)
+                    {
+                        let cooldown = record_wgc_ipc_backoff(device_name, "helper_init_err");
+                        log::warn!(
+                            "WGC helper ({device_name}) ERR header read failed ({e}); backing off WGC helper for {}s",
+                            cooldown.as_secs()
+                        );
+                        return Err(e);
+                    }
                     let len = (u16::from_le_bytes([hdr[0], hdr[1]]) as usize).min(MAX_ERR_MSG_LEN);
                     let hr = i32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
                     let mut msg_buf = vec![0u8; len];
@@ -1577,12 +2383,22 @@ impl WgcIpcCapturer {
                         let _ = pipe_read_exact(&api, pipe.raw(), read_event.raw(), &mut msg_buf, 1000);
                     }
                     let msg = String::from_utf8_lossy(&msg_buf);
+                    let cooldown = record_wgc_ipc_backoff(device_name, "helper_init_err");
+                    log::warn!(
+                        "WGC helper ({device_name}) init error (hr={hr:#x}): {msg}; backing off WGC helper for {}s",
+                        cooldown.as_secs()
+                    );
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         format!("WGC helper init error (hr={hr:#x}): {msg}"),
                     ));
                 }
                 other => {
+                    let cooldown = record_wgc_ipc_backoff(device_name, "helper_bad_tag");
+                    log::warn!(
+                        "Unexpected WGC helper ({device_name}) handshake tag {other}; backing off WGC helper for {}s",
+                        cooldown.as_secs()
+                    );
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("Unexpected WGC helper handshake tag: {other}"),
@@ -1661,6 +2477,9 @@ impl WgcIpcCapturer {
                 let mut out_tex: *mut ID3D11Texture2D = ptr::null_mut();
                 let mut hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
                 if hr_out != S_OK || out_tex.is_null() {
+                    log::warn!(
+                        "WGC IPC output CreateTexture2D with MISC_SHARED failed (hr={hr_out:#x}); falling back to non-shared texture"
+                    );
                     out_desc.MiscFlags = 0;
                     out_tex = ptr::null_mut();
                     hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
@@ -1700,14 +2519,74 @@ impl WgcIpcCapturer {
                 pipe: Some(pipe),
                 read_event,
                 write_event,
-                child_process,
-                _job: job,
+                child_process: Some(child_process),
+                _job: Some(job),
                 luid,
                 device_name: device_name.to_string(),
                 expected_width: width,
                 expected_height: height,
+                attempted_acquire: false,
                 received_first_frame: false,
+                pre_first_frame_backoff_recorded: false,
+                gdi_fallback_noted: false,
             })
+        }
+    }
+
+    pub(crate) fn note_gdi_fallback(&mut self) {
+        if self.gdi_fallback_noted {
+            return;
+        }
+        self.gdi_fallback_noted = true;
+        if !self.received_first_frame && self.attempted_acquire {
+            if !self.pre_first_frame_backoff_recorded {
+                self.pre_first_frame_backoff_recorded = true;
+                let cooldown = record_wgc_ipc_backoff(&self.device_name, "helper_no_first_frame");
+                log::warn!(
+                    "WGC helper ({}) fell back to GDI before first frame; backing off WGC helper for {}s",
+                    self.device_name,
+                    cooldown.as_secs()
+                );
+            }
+        } else if self.received_first_frame {
+            if let Some(cooldown) =
+                schedule_wgc_ipc_recovery(&self.device_name, "runtime_gdi_fallback", false)
+            {
+                log::info!(
+                    "WGC helper ({}) fell back to GDI after streaming; scheduling WGC recovery check in {}s",
+                    self.device_name,
+                    cooldown.as_secs()
+                );
+            }
+        } else if let Some(cooldown) =
+            schedule_wgc_ipc_recovery(&self.device_name, "forced_gdi_fallback", true)
+        {
+            log::info!(
+                "WGC helper ({}) switched to GDI before first acquire; scheduling WGC recovery check in {}s",
+                self.device_name,
+                cooldown.as_secs()
+            );
+        }
+    }
+
+    fn shutdown_helper(&mut self) {
+        // Close pipe first so helper's reader thread sees EOF and exits cleanly.
+        self.pipe = None;
+        if let Some(child) = self.child_process.as_ref() {
+            unsafe {
+                let _ = (self.api.wait_for_single_object)(child.raw(), HELPER_SHUTDOWN_GRACE_MS);
+            }
+        }
+        // Dropping `_job` (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) guarantees zero zombies.
+        self._job = None;
+        self.child_process = None;
+        self.shared_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        self.output_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
+        self.event_query = ComPtr(ptr::null_mut());
+        unsafe {
+            if !self.context.is_null() {
+                (*self.context.0).Flush();
+            }
         }
     }
 
@@ -1715,6 +2594,9 @@ impl WgcIpcCapturer {
         if self.output_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
             return Ok(());
         }
+        // Tear down the existing helper and its shared texture ring first so
+        // peak helper count stays strictly 1 during HDR->SDR fallback.
+        self.shutdown_helper();
         let replacement = Self::new(
             self.device.0,
             self.context.0,
@@ -1746,7 +2628,11 @@ impl WgcIpcCapturer {
                 Some(p) => p.raw(),
                 None => return Err(io::ErrorKind::ConnectionReset.into()),
             };
-            if (self.api.wait_for_single_object)(self.child_process.raw(), 0) != WAIT_TIMEOUT {
+            let child = match self.child_process.as_ref() {
+                Some(c) => c.raw(),
+                None => return Err(self.poison_pipe()),
+            };
+            if (self.api.wait_for_single_object)(child, 0) != WAIT_TIMEOUT {
                 log::info!("WGC IPC helper process exited during health probe");
                 return Err(self.poison_pipe());
             }
@@ -1778,6 +2664,7 @@ impl WgcIpcCapturer {
         } else {
             (timeout_ms as u64).max(FIRST_FRAME_MIN_WAIT_MS) as UINT
         };
+        self.attempted_acquire = true;
 
         unsafe {
             let mut latest = self.read_one_frame_msg(pipe, effective_timeout)?;
@@ -1824,39 +2711,126 @@ impl WgcIpcCapturer {
             }
             self.send_ack(pipe, latest.slot)?;
 
-            self.received_first_frame = true;
+            if !self.received_first_frame {
+                reset_wgc_ipc_backoff(&self.device_name);
+                self.received_first_frame = true;
+            }
             Ok((out_tex, self.output_desc))
         }
     }
 
-    unsafe fn read_one_frame_msg(&mut self, pipe: HANDLE, timeout_ms: u32) -> io::Result<FrameMsg> {
-        let mut tag = [0u8; 1];
-        match pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut tag, timeout_ms) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
-            Err(_) => return Err(self.poison_pipe()),
+    fn poison_pipe_with_pre_first_frame_backoff(&mut self, reason: &'static str) -> io::Error {
+        if !self.received_first_frame && !self.pre_first_frame_backoff_recorded {
+            self.pre_first_frame_backoff_recorded = true;
+            let cooldown = record_wgc_ipc_backoff(&self.device_name, reason);
+            log::warn!(
+                "WGC helper ({}) failed before first frame ({reason}); backing off WGC helper for {}s",
+                self.device_name,
+                cooldown.as_secs()
+            );
         }
-        match tag[0] {
+        self.poison_pipe()
+    }
+
+    unsafe fn read_one_frame_msg(&mut self, pipe: HANDLE, timeout_ms: u32) -> io::Result<FrameMsg> {
+        // Read up to a full MSG_FRAME packet (17 bytes) in a single ReadFile syscall.
+        // Helper only ever follows MSG_FRAME with another message; MSG_CLOSED (4B) and
+        // MSG_ERR (7+len B) are strictly terminal so this never over-reads into a next packet.
+        let mut buf = [0u8; 1 + FRAME_PAYLOAD_LEN];
+        let n = match pipe_read_some(&self.api, pipe, self.read_event.raw(), &mut buf, timeout_ms) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+            Err(_) => return Err(self.poison_pipe_with_pre_first_frame_backoff("helper_pipe_broken")),
+        };
+        match buf[0] {
             MSG_FRAME => {
-                let mut payload = [0u8; FRAME_PAYLOAD_LEN];
-                if pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut payload, 200)
+                let total = 1 + FRAME_PAYLOAD_LEN;
+                if n < total
+                    && pipe_read_exact(
+                        &self.api,
+                        pipe,
+                        self.read_event.raw(),
+                        &mut buf[n..total],
+                        200,
+                    )
                     .is_err()
                 {
-                    return Err(self.poison_pipe());
+                    return Err(
+                        self.poison_pipe_with_pre_first_frame_backoff("helper_frame_read_failed")
+                    );
                 }
+                let mut payload = [0u8; FRAME_PAYLOAD_LEN];
+                payload.copy_from_slice(&buf[1..total]);
                 Ok(decode_frame_payload(&payload))
             }
             MSG_CLOSED => {
-                let mut payload = [0u8; CLOSED_PAYLOAD_LEN];
-                let _ = pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut payload, 100);
-                Err(self.poison_pipe())
+                let total = 1 + CLOSED_PAYLOAD_LEN;
+                let got_payload = if n >= total {
+                    true
+                } else {
+                    pipe_read_exact(
+                        &self.api,
+                        pipe,
+                        self.read_event.raw(),
+                        &mut buf[n..total],
+                        100,
+                    )
+                    .is_ok()
+                };
+                if got_payload {
+                    let code = buf[1];
+                    let reason = closed_reason_str(code);
+                    if code == 3 {
+                        log::warn!("WGC helper closed session (code={code}, reason={reason})");
+                    } else {
+                        log::info!("WGC helper closed session (code={code}, reason={reason})");
+                    }
+                    // Code 2 is a benign display size/format/HDR transition, not a helper failure.
+                    if code == 2 {
+                        return Err(self.poison_pipe());
+                    }
+                }
+                Err(self.poison_pipe_with_pre_first_frame_backoff("helper_pre_first_frame_closed"))
             }
             MSG_ERR => {
-                let mut hdr = [0u8; 6];
-                let _ = pipe_read_exact(&self.api, pipe, self.read_event.raw(), &mut hdr, 100);
-                Err(self.poison_pipe())
+                let hdr_end = 1 + 6;
+                let got_hdr = if n >= hdr_end {
+                    true
+                } else {
+                    pipe_read_exact(
+                        &self.api,
+                        pipe,
+                        self.read_event.raw(),
+                        &mut buf[n..hdr_end],
+                        100,
+                    )
+                    .is_ok()
+                };
+                if got_hdr {
+                    let len = (u16::from_le_bytes([buf[1], buf[2]]) as usize).min(MAX_ERR_MSG_LEN);
+                    let hr = i32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]);
+                    let mut msg_buf = vec![0u8; len];
+                    if len > 0 {
+                        let already = n.saturating_sub(hdr_end).min(len);
+                        if already > 0 {
+                            msg_buf[..already].copy_from_slice(&buf[hdr_end..hdr_end + already]);
+                        }
+                        if already < len {
+                            let _ = pipe_read_exact(
+                                &self.api,
+                                pipe,
+                                self.read_event.raw(),
+                                &mut msg_buf[already..],
+                                100,
+                            );
+                        }
+                    }
+                    let msg = String::from_utf8_lossy(&msg_buf);
+                    log::warn!("WGC helper runtime error (hr={hr:#x}): {msg}");
+                }
+                Err(self.poison_pipe_with_pre_first_frame_backoff("helper_pre_first_frame_err"))
             }
-            _ => Err(self.poison_pipe()),
+            _ => Err(self.poison_pipe_with_pre_first_frame_backoff("helper_bad_frame_tag")),
         }
     }
 
@@ -1871,12 +2845,7 @@ impl WgcIpcCapturer {
 
 impl Drop for WgcIpcCapturer {
     fn drop(&mut self) {
-        // Close pipe first so helper's reader thread sees EOF and exits cleanly.
-        self.pipe = None;
-        unsafe {
-            let _ = (self.api.wait_for_single_object)(self.child_process.raw(), 150);
-        }
-        // Dropping `_job` (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) guarantees zero zombies.
+        self.shutdown_helper();
     }
 }
 
@@ -2267,6 +3236,9 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
         return 2;
     }
     let pipe_name = &args[0];
+    if !validate_helper_pipe_name(pipe_name) {
+        return 2;
+    }
     let luid_low: u32 = match args[1].parse() {
         Ok(v) => v,
         Err(_) => return 2,
@@ -2417,6 +3389,10 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
             drop(owned_nt);
         }
 
+        let stop_event = match create_manual_event(&api) {
+            Ok(e) => e,
+            Err(_) => return 5,
+        };
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ring = Arc::new((
             Mutex::new(SlotRingState {
@@ -2427,21 +3403,22 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
         ));
         let cancel_token = wgc_cap.cancel_token();
 
-        // Dedicated reader thread consumes parent ACKs and detects pipe closure
-        // immediately even when the desktop is completely static.
+        // Event-driven reader thread consumes parent ACKs and detects pipe
+        // closure immediately with zero idle CancelIoEx polling.
         let pipe_addr = pipe.raw() as usize;
         let read_ev_addr = read_event.raw() as usize;
+        let stop_ev_addr = stop_event.raw() as usize;
         let stop_reader = stop_flag.clone();
         let ring_reader = ring.clone();
         let reader_thread = thread::spawn(move || {
             let mut cmd = [0u8; CMD_PACKET_LEN];
             while !stop_reader.load(Ordering::Acquire) {
-                match pipe_read_exact(
+                match pipe_read_exact_interruptible(
                     &api,
                     pipe_addr as HANDLE,
                     read_ev_addr as HANDLE,
+                    stop_ev_addr as HANDLE,
                     &mut cmd,
-                    500,
                 ) {
                     Ok(()) => {
                         if cmd[0] == CMD_ACK && (cmd[1] as usize) < 2 {
@@ -2453,7 +3430,6 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
                             ring_reader.1.notify_all();
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(_) => break,
                 }
             }
@@ -2469,8 +3445,8 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
 
         struct ReaderThreadGuard {
             stop_flag: Arc<AtomicBool>,
-            cancel_io_ex: FnCancelIoEx,
-            pipe: HANDLE,
+            set_event: FnSetEvent,
+            stop_event: HANDLE,
             handle: Option<thread::JoinHandle<()>>,
         }
 
@@ -2478,7 +3454,7 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
             fn drop(&mut self) {
                 self.stop_flag.store(true, Ordering::Release);
                 unsafe {
-                    let _ = (self.cancel_io_ex)(self.pipe, ptr::null_mut());
+                    let _ = (self.set_event)(self.stop_event);
                 }
                 if let Some(h) = self.handle.take() {
                     let _ = h.join();
@@ -2488,15 +3464,53 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
 
         let reader_guard = ReaderThreadGuard {
             stop_flag: stop_flag.clone(),
-            cancel_io_ex: api.cancel_io_ex,
-            pipe: pipe.raw(),
+            set_event: api.set_event,
+            stop_event: stop_event.raw(),
             handle: Some(reader_thread),
         };
 
         let mut next_pref_slot: usize = 0;
         while !stop_flag.load(Ordering::Acquire) {
-            match wgc_cap.acquire_texture(200) {
-                Ok((src_tex, desc)) => {
+            // Wait for a free ping-pong slot BEFORE acquiring from WGC so:
+            // (1) WGC's 2-buffer frame pool naturally coalesces intermediate frames during backpressure;
+            // (2) WGC copies directly into `shared_textures[slot]` with zero intermediate helper VRAM textures.
+            let chosen_slot = {
+                let mut guard = match ring.0.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                loop {
+                    if guard.stopped || stop_flag.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    let mut picked = None;
+                    for cand in [next_pref_slot, next_pref_slot ^ 1] {
+                        if !guard.busy[cand] {
+                            picked = Some(cand);
+                            break;
+                        }
+                    }
+                    if let Some(slot) = picked {
+                        break Some(slot);
+                    }
+                    let (g2, _) = match ring
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(500))
+                    {
+                        Ok(r) => r,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard = g2;
+                }
+            };
+
+            let slot = match chosen_slot {
+                Some(s) => s,
+                None => break,
+            };
+
+            match wgc_cap.acquire_frame_into(1000, shared_textures[slot].0, false) {
+                Ok(desc) => {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
@@ -2506,56 +3520,26 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
                         break;
                     }
 
-                    // Pick a free ping-pong slot; wait until parent ACKs a slot so
-                    // the final static frame is never lost (WGC's 2-buffer frame pool
-                    // naturally coalesces intermediate frames while waiting).
-                    let chosen_slot = {
-                        let mut guard = match ring.0.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        loop {
-                            if guard.stopped || stop_flag.load(Ordering::Acquire) {
-                                break None;
-                            }
-                            let mut picked = None;
-                            for cand in [next_pref_slot, next_pref_slot ^ 1] {
-                                if !guard.busy[cand] {
-                                    guard.busy[cand] = true;
-                                    picked = Some(cand);
-                                    break;
-                                }
-                            }
-                            if let Some(slot) = picked {
-                                break Some(slot);
-                            }
-                            let (g2, _) = match ring
-                                .1
-                                .wait_timeout(guard, Duration::from_millis(50))
-                            {
-                                Ok(r) => r,
-                                Err(p) => p.into_inner(),
-                            };
-                            guard = g2;
-                        }
-                    };
-
-                    let slot = match chosen_slot {
-                        Some(s) => s,
-                        None => break,
-                    };
-                    next_pref_slot = slot ^ 1;
-
-                    (*context.0).CopyResource(
-                        shared_textures[slot].0 as *mut ID3D11Resource,
-                        src_tex as *mut ID3D11Resource,
-                    );
                     if gpu_fence_wait(&api, device.0, context.0, event_query.0).is_err() {
                         let closed_pkt = [MSG_CLOSED, 3, 0, 0];
                         let _ =
                             pipe_write_all(&api, pipe.raw(), write_event.raw(), &closed_pkt, 200);
                         break;
                     }
+
+                    // Mark slot busy strictly BEFORE notifying parent so a fast ACK
+                    // on `reader_thread` can never race ahead and get overwritten.
+                    {
+                        let mut guard = match ring.0.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if guard.stopped || stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        guard.busy[slot] = true;
+                    }
+                    next_pref_slot = slot ^ 1;
 
                     let pkt = encode_frame(&FrameMsg {
                         slot: slot as u8,
@@ -2568,6 +3552,11 @@ pub fn run_wgc_helper(args: &[String]) -> i32 {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    let closed_pkt = [MSG_CLOSED, 2, 0, 0];
+                    let _ = pipe_write_all(&api, pipe.raw(), write_event.raw(), &closed_pkt, 200);
+                    break;
+                }
                 Err(_) => {
                     let closed_pkt = [MSG_CLOSED, 1, 0, 0];
                     let _ = pipe_write_all(&api, pipe.raw(), write_event.raw(), &closed_pkt, 200);
@@ -2600,6 +3589,10 @@ mod tests {
             assert_eq!(mem::size_of::<JobObjectBasicLimitInformation>(), 64);
             assert_eq!(mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
             assert_eq!(mem::size_of::<ProcessEntry32W>(), 568);
+            assert_eq!(mem::size_of::<TokenStatistics>(), 56);
+            assert_eq!(mem::size_of::<TokenLinkedToken>(), 8);
+            assert_eq!(mem::size_of::<ServiceStatusProcess>(), 36);
+            assert_eq!(mem::size_of::<EnumServiceStatusProcessW>(), 56);
         }
         #[cfg(target_pointer_width = "32")]
         {
@@ -2610,6 +3603,10 @@ mod tests {
             assert_eq!(mem::size_of::<JobObjectBasicLimitInformation>(), 48);
             assert_eq!(mem::size_of::<JobObjectExtendedLimitInformation>(), 112);
             assert_eq!(mem::size_of::<ProcessEntry32W>(), 556);
+            assert_eq!(mem::size_of::<TokenStatistics>(), 56);
+            assert_eq!(mem::size_of::<TokenLinkedToken>(), 4);
+            assert_eq!(mem::size_of::<ServiceStatusProcess>(), 36);
+            assert_eq!(mem::size_of::<EnumServiceStatusProcessW>(), 44);
         }
     }
 
@@ -2663,5 +3660,164 @@ mod tests {
         assert!(build_pipe_sddl("S-1-SSS").is_err());
         assert!(build_pipe_sddl("S-1-5-21)(A;;GA;;;WD").is_err());
         assert!(build_pipe_sddl("").is_err());
+    }
+
+    #[test]
+    fn helper_pipe_name_validation() {
+        assert!(validate_helper_pipe_name(
+            r"\\.\pipe\rustdesk_wgc_1234_1_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!validate_helper_pipe_name(r"C:\Windows\Temp\evil.txt"));
+        assert!(!validate_helper_pipe_name(r"\\.\pipe\rustdesk_wgc_"));
+        assert!(!validate_helper_pipe_name(r"\\.\pipe\rustdesk_wgc_..\foo"));
+        assert!(!validate_helper_pipe_name(r"\\.\pipe\other_pipe"));
+    }
+
+    #[test]
+    fn system_sid_and_closed_reason_helpers() {
+        assert!(is_system_or_service_sid("S-1-5-18"));
+        assert!(is_system_or_service_sid("s-1-5-19"));
+        assert!(is_system_or_service_sid("S-1-5-20"));
+        assert!(!is_system_or_service_sid(
+            "S-1-5-21-3623811015-3361044348-30300820-1013"
+        ));
+        assert_eq!(closed_reason_str(1), "capture_closed_or_error");
+        assert_eq!(closed_reason_str(2), "size_or_format_changed");
+        assert_eq!(closed_reason_str(3), "gpu_fence_error");
+        assert_eq!(closed_reason_str(99), "unknown");
+    }
+
+    #[test]
+    fn encode_err_utf8_safe_truncation() {
+        let s = "错误".repeat(100); // 600 bytes, 3 bytes per char
+        let pkt = encode_err(-1, &s);
+        let len = u16::from_le_bytes([pkt[1], pkt[2]]) as usize;
+        assert!(len <= MAX_ERR_MSG_LEN);
+        assert_eq!(len % 3, 0);
+        assert!(std::str::from_utf8(&pkt[7..7 + len]).is_ok());
+    }
+
+    #[test]
+    fn wgc_ipc_backoff_schedule_and_reset() {
+        let mut b = WgcIpcBackoff::new();
+        let t0 = Instant::now();
+        assert!(b.remaining_cooldown(t0).is_none());
+        assert_eq!(b.record_failure(t0, "timeout"), Duration::from_secs(30));
+        assert!(b.remaining_cooldown(t0 + Duration::from_secs(10)).is_some());
+        assert!(!b.cooldown_expired(t0 + Duration::from_secs(10)));
+        assert!(b.cooldown_expired(t0 + Duration::from_secs(30)));
+        assert_eq!(
+            b.record_failure(t0 + Duration::from_secs(31), "timeout"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            b.record_failure(t0 + Duration::from_secs(92), "timeout"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            b.record_failure(t0 + Duration::from_secs(213), "timeout"),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            b.record_failure(t0 + Duration::from_secs(514), "timeout"),
+            Duration::from_secs(300)
+        );
+        b.reset();
+        assert!(b.remaining_cooldown(t0 + Duration::from_secs(515)).is_none());
+        assert_eq!(
+            b.record_failure(t0 + Duration::from_secs(516), "timeout"),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn capture_service_stop_pending_matcher() {
+        const RUNNING: DWORD = 4;
+        // Exact LUID match catches StopPending
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING)],
+                &["9ccc7".to_string()],
+            ),
+            Some("CaptureService_9ccc7")
+        );
+        // Running service never trips
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_9ccc7", RUNNING)],
+                &["9ccc7".to_string()],
+            ),
+            None
+        );
+        // Multi-session: another session's hung CaptureService does NOT block healthy session
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[
+                    ("CaptureService_9ccc7", RUNNING),
+                    ("CaptureService_dead1", SERVICE_STOP_PENDING),
+                ],
+                &["9ccc7".to_string()],
+            ),
+            None
+        );
+        // Multi-session: another session's hung CaptureService does NOT block healthy session
+        // even when current session's CaptureService is not yet active.
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_dead1", SERVICE_STOP_PENDING)],
+                &["9ccc7".to_string()],
+            ),
+            None
+        );
+        // Split-token UAC admin: first matching LUID is RUNNING, second matching LUID is STOP_PENDING
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[
+                    ("CaptureService_9ccc7", RUNNING),
+                    ("CaptureService_a1b2c", SERVICE_STOP_PENDING),
+                ],
+                &["9ccc7".to_string(), "a1b2c".to_string()],
+            ),
+            Some("CaptureService_a1b2c")
+        );
+        // Single interactive session fallback when LUID unavailable
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING)],
+                &[],
+            ),
+            Some("CaptureService_9ccc7")
+        );
+    }
+
+    #[test]
+    fn per_monitor_backoff_isolation_and_recovery_schedule() {
+        let mut map = WgcIpcBackoffMap::new();
+        let t0 = Instant::now();
+        let d1 = r"\\.\DISPLAY1";
+        let d2 = r"\\.\DISPLAY2";
+
+        // Failure on DISPLAY1 must not block DISPLAY2
+        assert_eq!(
+            map.get_or_insert_mut(d1, t0).record_failure(t0, "timeout"),
+            Duration::from_secs(30)
+        );
+        assert!(map.get(d1).unwrap().remaining_cooldown(t0).is_some());
+        assert!(map.get(d2).is_none());
+
+        // Case-insensitive lookup + recovery scheduling escapes permanent GDI trap
+        assert_eq!(
+            map.get_or_insert_mut(d2, t0)
+                .schedule_recovery(t0, "runtime_gdi_fallback"),
+            Duration::from_secs(WGC_RECOVERY_RETRY_SECS)
+        );
+        assert!(!map
+            .get(r"\\.\display2")
+            .unwrap()
+            .cooldown_expired(t0 + Duration::from_secs(WGC_RECOVERY_RETRY_SECS - 1)));
+        assert!(map
+            .get(r"\\.\display2")
+            .unwrap()
+            .cooldown_expired(t0 + Duration::from_secs(WGC_RECOVERY_RETRY_SECS)));
     }
 }

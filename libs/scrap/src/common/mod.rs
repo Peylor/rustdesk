@@ -138,6 +138,14 @@ pub trait TraitCapturer {
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
+    #[cfg(windows)]
+    fn is_wgc_healthy(&mut self) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn should_retry_wgc_after_gdi(&self) -> bool {
+        false
+    }
 
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice;

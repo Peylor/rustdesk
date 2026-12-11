@@ -65,6 +65,14 @@ impl TraitCapturer for Capturer {
         self.inner.set_gdi()
     }
 
+    fn is_wgc_healthy(&mut self) -> bool {
+        self.inner.is_wgc_healthy()
+    }
+
+    fn should_retry_wgc_after_gdi(&self) -> bool {
+        self.inner.should_retry_wgc_after_gdi()
+    }
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice {
         self.inner.device()
