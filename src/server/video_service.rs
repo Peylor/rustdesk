@@ -1767,8 +1767,19 @@ fn check_qos(
     *spf = video_qos.spf();
     let next_target_fps = video_qos.target_fps();
     if *target_fps != next_target_fps {
+        let prev_target_fps = *target_fps;
         *target_fps = next_target_fps;
         allow_err!(encoder.set_framerate(next_target_fps));
+        // If viewer raised target FPS into high-FPS territory (>= 90) after the hardware
+        // encoder was initialized at a lower rate (e.g. default 30/60), re-open the
+        // hardware encoder cleanly once so VBV/low-latency presets match the high target FPS.
+        if encoder.is_hardware() && prev_target_fps < 90 && next_target_fps >= 90 {
+            log::info!(
+                "switch encoder to match high target_fps ({prev_target_fps} -> {next_target_fps})"
+            );
+            drop(video_qos);
+            bail!("SWITCH");
+        }
     }
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();

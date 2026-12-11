@@ -50,7 +50,7 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 144;
+pub const MAX_FPS: u32 = crate::common::MAX_CUSTOM_FPS;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -428,8 +428,31 @@ impl VideoQoS {
         if fps < MIN_FPS || fps > MAX_FPS {
             return;
         }
+        let mut changed = false;
         if let Some(user) = self.users.get_mut(&id) {
+            let prev = user.custom_fps;
             user.custom_fps = Some(fps);
+            if prev != Some(fps) {
+                changed = true;
+                // Only adjust an already-measured viewer immediately; leave `user.delay.fps == None`
+                // intact during initial OptionMessage so cold-start probing and first-reply ABR
+                // triggers stay preserved.
+                if let Some(cur) = user.delay.fps {
+                    let new_cap = user.fps_cap();
+                    let congested =
+                        user.delay.consecutive_bad_samples > 0 || user.delay.stall_ticks > 0;
+                    if cur > new_cap {
+                        user.delay.fps = Some(new_cap);
+                    } else if !congested && fps > cur {
+                        user.delay.fps = Some(new_cap);
+                        user.delay.fps_before_congestion = None;
+                        user.delay.startup_good_samples = u8::MAX;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.adjust_fps();
         }
     }
 
@@ -977,6 +1000,42 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn custom_fps_change_applies_immediately() {
+        let mut qos = stable_qos();
+        assert_eq!(qos.fps(), FPS);
+        // Raising custom FPS jumps immediately to the requested target without waiting for slow growth.
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.fps(), 120);
+        // Raising further to 144 applies immediately.
+        qos.user_custom_fps(1, 144);
+        assert_eq!(qos.fps(), 144);
+        // Lowering custom FPS clamps immediately.
+        qos.user_custom_fps(1, 60);
+        assert_eq!(qos.fps(), 60);
+    }
+
+    #[test]
+    fn custom_fps_preserves_cold_start_and_active_congestion() {
+        // Cold-start viewer before any TestDelay reply must keep `delay.fps == None`.
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.users[&1].delay.fps, None);
+        assert_eq!(qos.target_fps(), 120);
+        assert_eq!(qos.fps(), INIT_FPS);
+
+        // Congested viewer receiving a higher custom_fps must not override active congestion.
+        let mut congested = stable_qos();
+        for _ in 0..3 {
+            congested.user_network_delay(1, 400);
+        }
+        let lowered = congested.fps();
+        assert!(lowered < FPS);
+        congested.user_custom_fps(1, 120);
+        assert_eq!(congested.fps(), lowered);
     }
 
     mod adaptation;
