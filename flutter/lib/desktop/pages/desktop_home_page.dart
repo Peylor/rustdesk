@@ -129,7 +129,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     return ChangeNotifierProvider.value(
       value: gFFI.serverModel,
       child: Container(
-        width: isIncomingOnly ? 280.0 : 200.0,
+        width: isIncomingOnly ? 280.0 : 236.0,
         color: Theme.of(context).colorScheme.background,
         child: Stack(
           children: [
@@ -188,38 +188,40 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   buildIDBoard(BuildContext context) {
     final model = gFFI.serverModel;
     return Container(
-      margin: const EdgeInsets.only(left: 20, right: 11),
-      height: 57,
+      margin: const EdgeInsets.only(left: 22, right: 16, top: 14, bottom: 6),
+      height: 68,
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            width: 2,
-            decoration: const BoxDecoration(color: MyTheme.accent),
-          ).marginOnly(top: 5),
+            width: 3,
+            decoration: BoxDecoration(
+              color: MyTheme.accent,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ).marginOnly(top: 4, bottom: 4),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(left: 7),
+              padding: const EdgeInsets.only(left: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Container(
-                    height: 25,
+                    height: 26,
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Text(
                           translate("ID"),
                           style: TextStyle(
-                              fontSize: 14,
+                              fontSize: 13,
                               color: Theme.of(context)
                                   .textTheme
                                   .titleLarge
                                   ?.color
-                                  ?.withOpacity(0.5)),
-                        ).marginOnly(top: 5),
+                                  ?.withOpacity(0.55)),
+                        ),
                         buildPopupMenu(context)
                       ],
                     ),
@@ -234,12 +236,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                       child: TextFormField(
                         controller: model.serverId,
                         readOnly: true,
-                        decoration: InputDecoration(
+                        decoration: const InputDecoration(
+                          filled: false,
                           border: InputBorder.none,
-                          contentPadding: EdgeInsets.only(top: 10, bottom: 10),
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          isDense: true,
+                          contentPadding: EdgeInsets.only(top: 8, bottom: 4),
                         ),
-                        style: TextStyle(
+                        style: const TextStyle(
                           fontSize: 22,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 0.4,
                         ),
                       ).workaroundFreezeLinuxMint(),
                     ),
@@ -295,26 +303,28 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final showOneTime = model.approveMode != 'click' &&
         model.verificationMethod != kUsePermanentPassword;
     return Container(
-      margin: EdgeInsets.only(left: 20.0, right: 16, top: 13, bottom: 13),
+      margin: const EdgeInsets.only(left: 22.0, right: 16, top: 16, bottom: 14),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.baseline,
-        textBaseline: TextBaseline.alphabetic,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Container(
-            width: 2,
-            height: 52,
-            decoration: BoxDecoration(color: MyTheme.accent),
+            width: 3,
+            height: 54,
+            decoration: BoxDecoration(
+              color: MyTheme.accent,
+              borderRadius: BorderRadius.circular(2),
+            ),
           ),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(left: 7),
+              padding: const EdgeInsets.only(left: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   AutoSizeText(
                     translate("One-time Password"),
                     style: TextStyle(
-                        fontSize: 14, color: textColor?.withOpacity(0.5)),
+                        fontSize: 13, color: textColor?.withOpacity(0.55)),
                     maxLines: 1,
                   ),
                   Row(
@@ -331,12 +341,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           child: TextFormField(
                             controller: model.serverPasswd,
                             readOnly: true,
-                            decoration: InputDecoration(
+                            decoration: const InputDecoration(
+                              filled: false,
                               border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              isDense: true,
                               contentPadding:
-                                  EdgeInsets.only(top: 14, bottom: 10),
+                                  EdgeInsets.only(top: 10, bottom: 6),
                             ),
-                            style: TextStyle(fontSize: 15),
+                            style: const TextStyle(fontSize: 16),
                           ).workaroundFreezeLinuxMint(),
                         ),
                       ),
@@ -390,7 +404,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final isOutgoingOnly = bind.isOutgoingOnly();
     return Padding(
       padding:
-          const EdgeInsets.only(left: 20.0, right: 16, top: 16.0, bottom: 5),
+          const EdgeInsets.only(left: 22.0, right: 18, top: 24.0, bottom: 10),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -407,8 +421,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                 ),
             ],
           ),
-          SizedBox(
-            height: 10.0,
+          const SizedBox(
+            height: 12.0,
           ),
           if (!isOutgoingOnly)
             Text(
@@ -622,18 +636,21 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       children: [
         Container(
           margin: EdgeInsets.fromLTRB(
-              0, marginTop, 0, bind.isIncomingOnly() ? marginTop : 0),
+              14, marginTop, 14, bind.isIncomingOnly() ? marginTop : 12),
           child: Container(
               decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-                colors: [
-                  Color.fromARGB(255, 226, 66, 188),
-                  Color.fromARGB(255, 244, 114, 124),
-                ],
-              )),
-              padding: EdgeInsets.all(20),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                      color: const Color(0xFF4C3F78), width: 1.0),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color(0xFF2B2242),
+                      Color(0xFF1D1B26),
+                    ],
+                  )),
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
               child: Column(
                   mainAxisAlignment: MainAxisAlignment.start,
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -642,23 +659,23 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                               Center(
                                   child: Text(
                                 translate(title),
-                                style: TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
+                                style: const TextStyle(
+                                    color: Color(0xFFEDE9FE),
+                                    fontWeight: FontWeight.w600,
                                     fontSize: 15),
-                              ).marginOnly(bottom: 6)),
+                              ).marginOnly(bottom: 8)),
                             ]
                           : <Widget>[]) +
                       <Widget>[
                         if (content.isNotEmpty)
                           Text(
                             translate(content),
-                            style: TextStyle(
+                            style: const TextStyle(
                                 height: 1.5,
-                                color: Colors.white,
+                                color: Color(0xFFD4D4D8),
                                 fontWeight: FontWeight.normal,
                                 fontSize: 13),
-                          ).marginOnly(bottom: 20)
+                          ).marginOnly(bottom: 18)
                       ] +
                       (btnText.isNotEmpty
                           ? <Widget>[
@@ -666,14 +683,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
                                     FixedWidthButton(
-                                      width: 150,
+                                      width: 152,
                                       padding: 8,
                                       isOutline: true,
                                       text: translate(btnText),
-                                      textColor: Colors.white,
-                                      borderColor: Colors.white,
-                                      textSize: 20,
-                                      radius: 10,
+                                      textColor: const Color(0xFFEDE9FE),
+                                      borderColor: const Color(0xFF8B6CE8),
+                                      textSize: 15,
+                                      radius: 8,
                                       onTap: onPressed,
                                     )
                                   ])
@@ -687,24 +704,24 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                           await launchUrl(Uri.parse(link!)),
                                       child: Text(
                                         translate(help),
-                                        style: TextStyle(
+                                        style: const TextStyle(
                                             decoration:
                                                 TextDecoration.underline,
-                                            color: Colors.white,
+                                            color: Color(0xFFC4B5FD),
                                             fontSize: 12),
-                                      )).marginOnly(top: 6)),
+                                      )).marginOnly(top: 10)),
                             ]
                           : <Widget>[]))),
         ),
         if (closeButton != null && closeButton == true)
           Positioned(
-            top: 18,
-            right: 0,
+            top: marginTop + 4,
+            right: 16,
             child: IconButton(
-              icon: Icon(
+              icon: const Icon(
                 Icons.close,
-                color: Colors.white,
-                size: 20,
+                color: Color(0xFFA1A1AA),
+                size: 18,
               ),
               onPressed: closeCard,
             ),

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/peylor_branding.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
@@ -2616,6 +2617,73 @@ class _About extends StatefulWidget {
 }
 
 class _AboutState extends State<_About> {
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  static bool _isChineseAboutLocale() {
+    final String selected =
+        bind.mainGetLocalOption(key: kCommConfKeyLang).trim().toLowerCase();
+    if (selected.isNotEmpty && selected != 'default') {
+      return selected.startsWith('zh');
+    }
+    return localeName.toLowerCase().startsWith('zh');
+  }
+
+  Widget _metaRow(BuildContext context, String label, String value) {
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7.0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(
+              label,
+              style: TextStyle(
+                color: isDark ? const Color(0xFF8E8E98) : Colors.black54,
+                fontSize: 13,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value.isEmpty ? '—' : value,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                color: isDark ? const Color(0xFFE4E4E7) : Colors.black87,
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _subtleLink(String label, String url) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(6),
+      onTap: () => launchUrlString(url),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: Color(0xFFB49BFF),
+            fontSize: 12.5,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return futureBuilder(future: () async {
@@ -2632,81 +2700,225 @@ class _AboutState extends State<_About> {
         'myId': myId
       };
     }(), hasData: (data) {
-      final license = data['license'].toString();
-      final version = data['version'].toString();
-      final buildDate = data['buildDate'].toString();
-      final fingerprint = data['fingerprint'].toString();
-      final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
-      final scrollController = ScrollController();
-      return SingleChildScrollView(
-        controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(
-                height: 8.0,
-              ),
-              SelectionArea(
-                  child: Text('${translate('Version')}: $version')
-                      .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('Build Date')}: $buildDate')
-                      .marginSymmetric(vertical: 4.0)),
-              if (!isWeb)
-                SelectionArea(
-                    child: Text('${translate('Fingerprint')}: $fingerprint')
-                        .marginSymmetric(vertical: 4.0)),
-              SelectionArea(
-                  child: Text('${translate('ID')}: $myId')
-                      .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
-                padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
-                child: SelectionArea(
-                    child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
+      final license = data['license'].toString().trim();
+      final version = data['version'].toString().trim();
+      final buildDate = data['buildDate'].toString().trim();
+      final fingerprint = data['fingerprint'].toString().trim();
+      final myId = data['myId'].toString().trim();
+      final bool isDark = Theme.of(context).brightness == Brightness.dark;
+      final String year = DateTime.now().toString().substring(0, 4);
+      final String licenseSummary =
+          license.isEmpty ? 'GNU AGPL-3.0' : license;
+
+      return LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          controller: _scrollController,
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 28),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: (constraints.maxHeight - 56).clamp(0.0, double.infinity),
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF191821)
+                        : Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: isDark
+                          ? const Color(0xFF332D47)
+                          : const Color(0xFFE4E4E7),
+                      width: 1.0,
+                    ),
+                  ),
+                  padding: const EdgeInsets.fromLTRB(32, 30, 32, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // 1. Centered Hero Brand Header
+                      Center(
+                        child: PeylorScriptText.brand(
+                          height: 48,
+                          color: isDark
+                              ? const Color(0xFFF5F3FF)
+                              : const Color(0xFF18181B),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF252038)
+                                : const Color(0xFFF3F0FF),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: isDark
+                                  ? const Color(0xFF4C3F78)
+                                  : const Color(0xFFD8CCFF),
+                              width: 0.8,
+                            ),
                           ),
-                          Text(
-                            translate('Slogan_tip'),
+                          child: Text(
+                            'Remote · WGC / High-FPS V3.3.1',
                             style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
+                              color: isDark
+                                  ? const Color(0xFFC4B5FD)
+                                  : const Color(0xFF6D4AFF),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Center(
+                        child: Text(
+                          'Based on RustDesk $version · GNU AGPL-3.0',
+                          style: TextStyle(
+                            color: isDark
+                                ? const Color(0xFF8E8E98)
+                                : Colors.black54,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 22),
+
+                      // 2. Clean 2-Column Metadata Panel (selectable)
+                      Container(
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? const Color(0xFF13121A)
+                              : const Color(0xFFF7F7FA),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: isDark
+                                ? const Color(0xFF262432)
+                                : const Color(0xFFEAEAEF),
+                            width: 1.0,
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 10),
+                        child: SelectionArea(
+                          child: Column(
+                            children: [
+                              _metaRow(context, translate('Version'), version),
+                              Divider(
+                                  height: 1,
+                                  color: isDark
+                                      ? const Color(0xFF22202C)
+                                      : const Color(0xFFECECF0)),
+                              _metaRow(
+                                  context, translate('Build Date'), buildDate),
+                              Divider(
+                                  height: 1,
+                                  color: isDark
+                                      ? const Color(0xFF22202C)
+                                      : const Color(0xFFECECF0)),
+                              _metaRow(context, translate('ID'), myId),
+                              if (!isWeb && fingerprint.isNotEmpty) ...[
+                                Divider(
+                                    height: 1,
+                                    color: isDark
+                                        ? const Color(0xFF22202C)
+                                        : const Color(0xFFECECF0)),
+                                _metaRow(context, translate('Fingerprint'),
+                                    fingerprint),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // 3. Understated Centered Links (includes AGPL-3.0 §5(d) license link)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          _subtleLink(translate('Privacy Statement'),
+                              'https://rustdesk.com/privacy.html'),
+                          Text(
+                            '·',
+                            style: TextStyle(
+                              color: isDark
+                                  ? const Color(0xFF52525B)
+                                  : Colors.black26,
+                            ),
+                          ),
+                          _subtleLink(
+                              translate('Website'), 'https://rustdesk.com'),
+                          Text(
+                            '·',
+                            style: TextStyle(
+                              color: isDark
+                                  ? const Color(0xFF52525B)
+                                  : Colors.black26,
+                            ),
+                          ),
+                          _subtleLink('GNU AGPL-3.0',
+                              'https://www.gnu.org/licenses/agpl-3.0.html'),
                         ],
                       ),
-                    ),
-                  ],
-                )),
-              ).marginSymmetric(vertical: 4.0)
-            ],
-          ).marginOnly(left: _kContentHMargin)
-        ]),
+
+                      // 4. Centered Interactive Quote Block (click to cycle)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        child: Divider(
+                          height: 1,
+                          color: isDark
+                              ? const Color(0xFF2B263B)
+                              : const Color(0xFFE4E4E7),
+                        ),
+                      ),
+                      Container(
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? const Color(0xFF151320)
+                              : const Color(0xFF181622),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: const Color(0xFF3A3159),
+                            width: 0.9,
+                          ),
+                        ),
+                        padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+                        child: PeylorAboutQuote(
+                          isChinese: _isChineseAboutLocale(),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+
+                      // 5. Quiet Upstream Copyright & No-Warranty Footer (AGPL-3.0 §5(a)/(d))
+                      SelectionArea(
+                        child: Text(
+                          'Modified 2026-12-11 (Peylor Remote WGC/High-FPS Build · No Warranty)\n'
+                          'Upstream Copyright © $year Purslane Tech Pte. Ltd. · $licenseSummary',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: isDark
+                                ? const Color(0xFF71717A)
+                                : Colors.black45,
+                            fontSize: 11.5,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       );
     });
   }

@@ -458,12 +458,13 @@ class _CmHeaderState extends State<_CmHeader>
     return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10.0),
+        border: Border.all(color: Color(0xFF4C3F78), width: 1.0),
         gradient: LinearGradient(
           begin: Alignment.topRight,
           end: Alignment.bottomLeft,
           colors: [
-            Color(0xff00bfe1),
-            Color(0xff0071ff),
+            Color(0xFF332952),
+            Color(0xFF1D1A26),
           ],
         ),
       ),
@@ -598,14 +599,15 @@ class _CmHeaderState extends State<_CmHeader>
       height: 70,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: str2color(client.name),
+        color: Color(0xFF16151E),
+        border: Border.all(color: Color(0xFF6B59A8), width: 1.2),
         borderRadius: BorderRadius.circular(15.0),
       ),
       child: Text(
         client.name.isNotEmpty ? client.name[0] : '?',
         style: TextStyle(
           fontWeight: FontWeight.bold,
-          color: Colors.white,
+          color: Color(0xFFEDE9FE),
           fontSize: 55,
         ),
       ),

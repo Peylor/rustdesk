@@ -148,7 +148,11 @@ class _PeerCardState extends State<_PeerCard>
       children: [
         Container(
             decoration: BoxDecoration(
-              color: str2color('${peer.id}${peer.platform}', 0x7f),
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? Color.alphaBlend(
+                      str2color('${peer.id}${peer.platform}', 0x30),
+                      const Color(0xFF1F1E28))
+                  : str2color('${peer.id}${peer.platform}', 0x7f),
               borderRadius: isPortrait
                   ? BorderRadius.circular(_tileRadius)
                   : BorderRadius.only(
@@ -306,7 +310,11 @@ class _PeerCardState extends State<_PeerCard>
               children: [
                 Expanded(
                   child: Container(
-                    color: str2color('${peer.id}${peer.platform}', 0x7f),
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? Color.alphaBlend(
+                            str2color('${peer.id}${peer.platform}', 0x30),
+                            const Color(0xFF1F1E28))
+                        : str2color('${peer.id}${peer.platform}', 0x7f),
                     child: Row(
                       children: [
                         Expanded(
