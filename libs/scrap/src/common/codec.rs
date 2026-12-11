@@ -71,6 +71,10 @@ pub trait EncoderApi {
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
+    fn set_framerate(&mut self, _fps: u32) -> ResultType<()> {
+        Ok(())
+    }
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;
@@ -132,7 +136,12 @@ pub enum EncodingUpdate {
 
 impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
-        log::info!("new encoder: {config:?}, i444: {i444}");
+        Self::new_with_fps(config, i444, 60)
+    }
+
+    #[allow(unused_variables)]
+    pub fn new_with_fps(config: EncoderCfg, i444: bool, target_fps: u32) -> ResultType<Encoder> {
+        log::info!("new encoder: {config:?}, i444: {i444}, target_fps: {target_fps}");
         match config {
             EncoderCfg::VPX(_) => Ok(Encoder {
                 codec: Box::new(VpxEncoder::new(config, i444)?),
@@ -142,7 +151,7 @@ impl Encoder {
             }),
 
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => match HwRamEncoder::new(config, i444) {
+            EncoderCfg::HWRAM(hw_cfg) => match HwRamEncoder::new_with_fps(hw_cfg, target_fps) {
                 Ok(hw) => Ok(Encoder {
                     codec: Box::new(hw),
                 }),
@@ -154,7 +163,7 @@ impl Encoder {
                 }
             },
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => match VRamEncoder::new(config, i444) {
+            EncoderCfg::VRAM(vram_cfg) => match VRamEncoder::new_with_fps(vram_cfg, target_fps) {
                 Ok(tex) => Ok(Encoder {
                     codec: Box::new(tex),
                 }),

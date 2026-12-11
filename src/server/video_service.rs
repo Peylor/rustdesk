@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -56,9 +49,10 @@ use std::io::ErrorKind::ConnectionReset;
 #[cfg(windows)]
 use std::sync::Once;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::Condvar,
     time::{self, Duration, Instant},
 };
 
@@ -121,11 +115,270 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+#[cfg(windows)]
+mod win_pacer {
+    use std::{
+        ffi::c_void,
+        ptr,
+        sync::OnceLock,
+        time::Duration,
+    };
+    use winapi::{
+        shared::{
+            minwindef::{BOOL, DWORD, FALSE, HMODULE, UINT},
+            ntdef::{HANDLE, LARGE_INTEGER, LPCWSTR},
+        },
+        um::{
+            handleapi::CloseHandle,
+            libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+            synchapi::WaitForSingleObject,
+            winbase::INFINITE,
+            winnt::TIMER_ALL_ACCESS,
+        },
+    };
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: DWORD = 0x0000_0002;
+
+    type FnCreateWaitableTimerExW = unsafe extern "system" fn(
+        *mut c_void,
+        LPCWSTR,
+        DWORD,
+        DWORD,
+    ) -> HANDLE;
+    type FnSetWaitableTimer = unsafe extern "system" fn(
+        HANDLE,
+        *const LARGE_INTEGER,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        BOOL,
+    ) -> BOOL;
+    type FnTimePeriod = unsafe extern "system" fn(UINT) -> UINT;
+
+    struct TimerApis {
+        create_waitable_timer_ex_w: Option<FnCreateWaitableTimerExW>,
+        set_waitable_timer: Option<FnSetWaitableTimer>,
+        time_begin_period: Option<FnTimePeriod>,
+        time_end_period: Option<FnTimePeriod>,
+    }
+
+    unsafe impl Send for TimerApis {}
+    unsafe impl Sync for TimerApis {}
+
+    unsafe fn load_sys_dll(name: &str) -> HMODULE {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+
+    fn apis() -> &'static TimerApis {
+        static APIS: OnceLock<TimerApis> = OnceLock::new();
+        APIS.get_or_init(|| unsafe {
+            let k32 = load_sys_dll("kernel32.dll");
+            let winmm = load_sys_dll("winmm.dll");
+            let create_waitable_timer_ex_w = if !k32.is_null() {
+                let p = GetProcAddress(k32, b"CreateWaitableTimerExW\0".as_ptr() as _);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<_, FnCreateWaitableTimerExW>(p))
+                }
+            } else {
+                None
+            };
+            let set_waitable_timer = if !k32.is_null() {
+                let p = GetProcAddress(k32, b"SetWaitableTimer\0".as_ptr() as _);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<_, FnSetWaitableTimer>(p))
+                }
+            } else {
+                None
+            };
+            let time_begin_period = if !winmm.is_null() {
+                let p = GetProcAddress(winmm, b"timeBeginPeriod\0".as_ptr() as _);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<_, FnTimePeriod>(p))
+                }
+            } else {
+                None
+            };
+            let time_end_period = if !winmm.is_null() {
+                let p = GetProcAddress(winmm, b"timeEndPeriod\0".as_ptr() as _);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<_, FnTimePeriod>(p))
+                }
+            } else {
+                None
+            };
+            TimerApis {
+                create_waitable_timer_ex_w,
+                set_waitable_timer,
+                time_begin_period,
+                time_end_period,
+            }
+        })
+    }
+
+    pub struct FramePacer {
+        timer: HANDLE,
+        period_active: bool,
+    }
+
+    impl FramePacer {
+        pub fn new() -> Self {
+            let api = apis();
+            let timer = unsafe {
+                if let (Some(create), Some(_)) =
+                    (api.create_waitable_timer_ex_w, api.set_waitable_timer)
+                {
+                    create(
+                        ptr::null_mut(),
+                        ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                } else {
+                    ptr::null_mut()
+                }
+            };
+            // Only raise global timer tick rate to 1ms when high-res waitable timers
+            // are unavailable (e.g., pre-Win10 1803) so we preserve sub-ms pacing everywhere.
+            let period_active = if timer.is_null() {
+                unsafe { api.time_begin_period.map_or(false, |f| f(1) == 0) }
+            } else {
+                false
+            };
+            Self {
+                timer,
+                period_active,
+            }
+        }
+
+        pub fn sleep(&self, dur: Duration) {
+            if dur.is_zero() {
+                return;
+            }
+            if !self.timer.is_null() {
+                if let Some(set_timer) = apis().set_waitable_timer {
+                    let ticks_100ns = (dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+                    let mut due: LARGE_INTEGER = unsafe { std::mem::zeroed() };
+                    unsafe {
+                        *due.QuadPart_mut() = -ticks_100ns;
+                        if set_timer(
+                            self.timer,
+                            &due,
+                            0,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            FALSE,
+                        ) != FALSE
+                        {
+                            WaitForSingleObject(self.timer, INFINITE);
+                            return;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(dur);
+        }
+    }
+
+    impl Drop for FramePacer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.timer.is_null() {
+                    CloseHandle(self.timer);
+                    self.timer = ptr::null_mut();
+                }
+                if self.period_active {
+                    if let Some(end) = apis().time_end_period {
+                        end(1);
+                    }
+                    self.period_active = false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_pacer {
+    use std::time::Duration;
+
+    pub struct FramePacer;
+
+    impl FramePacer {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn sleep(&self, dur: Duration) {
+            std::thread::sleep(dur);
+        }
+    }
+}
+
+struct FrameFetchedNotifier {
+    queue: Mutex<VecDeque<(i32, Option<Instant>)>>,
+    cv: Condvar,
+}
+
+impl FrameFetchedNotifier {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn send(&self, item: (i32, Option<Instant>)) {
+        let mut q = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if q.len() >= 1024 {
+            q.pop_front();
+        }
+        q.push_back(item);
+        self.cv.notify_one();
+    }
+
+    fn drain_or_wait(&self, fetched_conn_ids: &mut HashSet<i32>, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut q = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while q.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let (guard, wait_res) = match self.cv.wait_timeout(q, remaining) {
+                Ok(r) => r,
+                Err(p) => p.into_inner(),
+            };
+            q = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        while let Some((id, instant)) = q.pop_front() {
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+            }
+            fetched_conn_ids.insert(id);
+        }
+    }
+}
 
 lazy_static::lazy_static! {
-    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
+    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, Arc<FrameFetchedNotifier>>> = Mutex::new(HashMap::default());
 
     // display_idx -> set of conn id.
     // Used to record which connections need to be notified when
@@ -147,8 +400,13 @@ struct Screenshot {
 
 #[inline]
 pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
-    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
-        notifier.0.send((conn_id, frame_tm)).ok();
+    let notifier = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .get(&display_idx)
+        .cloned();
+    if let Some(notifier) = notifier {
+        notifier.send((conn_id, frame_tm));
     }
 }
 
@@ -167,11 +425,15 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
             })
             .collect()
     };
-    let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
-    for display_idx in vec_display_idx {
-        if let Some(notifier) = notifiers.get(&display_idx) {
-            notifier.0.send((conn_id, frame_tm)).ok();
-        }
+    let targets: Vec<Arc<FrameFetchedNotifier>> = {
+        let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
+        vec_display_idx
+            .into_iter()
+            .filter_map(|idx| notifiers.get(&idx).cloned())
+            .collect()
+    };
+    for notifier in targets {
+        notifier.send((conn_id, frame_tm));
     }
 }
 
@@ -179,14 +441,21 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    notifier: Option<Arc<FrameFetchedNotifier>>,
 }
 
 impl VideoFrameController {
     fn new(display_idx: usize) -> Self {
+        let notifier = FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&display_idx)
+            .cloned();
         Self {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            notifier,
         }
     }
 
@@ -205,49 +474,25 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
+        let notifier = match self.notifier.as_ref() {
+            Some(n) => n,
+            None => {
+                self.notifier = FRAME_FETCHED_NOTIFIERS
+                    .lock()
+                    .unwrap()
+                    .get(&self.display_idx)
+                    .cloned();
+                match self.notifier.as_ref() {
+                    Some(n) => n,
+                    None => return,
                 }
             }
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
-        }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-        }
+        notifier.drain_or_wait(fetched_conn_ids, Duration::from_millis(timeout_millis));
     }
 }
 
@@ -306,10 +551,7 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .lock()
         .unwrap()
         .entry(idx)
-        .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
-        });
+        .or_insert_with(|| Arc::new(FrameFetchedNotifier::new()));
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
@@ -658,6 +900,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let mut target_fps = video_qos.target_fps();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -668,6 +911,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         &c,
         sp.name(),
         quality,
+        target_fps,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -688,6 +932,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
+                target_fps,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -717,6 +962,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    let frame_pacer = win_pacer::FramePacer::new();
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -758,6 +1004,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut encoder,
             &mut quality,
             &mut spf,
+            &mut target_fps,
             client_record,
             &mut send_counter,
             &mut second_instant,
@@ -822,6 +1069,21 @@ fn run(vs: VideoService) -> ResultType<()> {
         let now = time::Instant::now();
         if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
             last_check_displays = now;
+            #[cfg(all(windows, feature = "vram"))]
+            if !c.is_gdi()
+                && !last_portable_service_running
+                && !encoder.input_texture()
+                && matches!(codec_format, CodecFormat::H264 | CodecFormat::H265)
+                && scrap::codec::enable_vram_option(true)
+                && VRamEncoder::try_get_for_service(&c.device(), codec_format, Some(&sp.name()))
+                    .is_some()
+            {
+                log::info!(
+                    "zero-copy VRAM encoder became available for {}; switching to VRAM",
+                    sp.name()
+                );
+                bail!("SWITCH");
+            }
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
@@ -1031,25 +1293,27 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
-        let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
-            if vs.source.is_monitor() {
-                check_privacy_mode_changed(&sp, display_idx, &c)?;
+        if !frame_controller.send_conn_ids.is_empty() {
+            let timeout_millis = 3_000u64;
+            let wait_begin = Instant::now();
+            while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+                if vs.source.is_monitor() {
+                    check_privacy_mode_changed(&sp, display_idx, &c)?;
+                }
+                frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
+                // break if all connections have received current frame
+                if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
+                    break;
+                }
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
-                break;
-            }
+            DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
         if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+            frame_pacer.sleep(spf - elapsed);
         }
     }
 
@@ -1092,6 +1356,7 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    target_fps: u32,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1116,7 +1381,7 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
+    let encoder = Encoder::new_with_fps(encoder_cfg.clone(), use_i444, target_fps)?;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
 
@@ -1131,7 +1396,7 @@ fn get_encoder_config(
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
         log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
+        VRamEncoder::set_not_use(_name.clone(), true);
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
@@ -1141,7 +1406,9 @@ fn get_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if let Some(feature) =
+                VRamEncoder::try_get_for_service(&c.device(), negotiated_codec, Some(&_name))
+            {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
@@ -1490,6 +1757,7 @@ fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
     spf: &mut Duration,
+    target_fps: &mut u32,
     client_record: bool,
     send_counter: &mut usize,
     second_instant: &mut Instant,
@@ -1497,6 +1765,11 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    let next_target_fps = video_qos.target_fps();
+    if *target_fps != next_target_fps {
+        *target_fps = next_target_fps;
+        allow_err!(encoder.set_framerate(next_target_fps));
+    }
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

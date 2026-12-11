@@ -104,21 +104,26 @@ impl CapturerGDI {
                 return Err("Failed to copy screen to Windows buffer".into());
             }
 
-            let stride = self.width * PIXEL_WIDTH;
-            let size: usize = (stride * self.height) as usize;
-            let mut data1: Vec<u8> = Vec::with_capacity(size);
-            data1.set_len(size);
+            if self.width <= 0 || self.height <= 0 {
+                return Err("Invalid GDI capture dimensions".into());
+            }
+            let stride = self.width.checked_mul(PIXEL_WIDTH).ok_or("GDI stride overflow")?;
+            let size = (stride as usize)
+                .checked_mul(self.height as usize)
+                .ok_or("GDI buffer size overflow")?;
             data.resize(size, 0);
 
+            // Negative `biHeight` requests a top-down DIB directly from GDI,
+            // avoiding per-frame full-resolution shadow allocation + ARGBMirror + ARGBRotate(180).
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as _,
                     biWidth: self.width as _,
-                    biHeight: self.height as _,
+                    biHeight: -self.height as _,
                     biPlanes: 1,
                     biBitCount: (8 * PIXEL_WIDTH) as _,
                     biCompression: BI_RGB,
-                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,
+                    biSizeImage: 0,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
@@ -132,36 +137,19 @@ impl CapturerGDI {
                 }],
             };
 
-            // copy bits into Vec
+            // copy bits directly into caller's top-down BGRA Vec
             let res = GetDIBits(
                 self.dc,
                 self.bmp,
                 0,
                 self.height as _,
-                &mut data[0] as *mut u8 as _,
+                data.as_mut_ptr() as _,
                 &mut bmi as _,
                 DIB_RGB_COLORS,
             );
             if res == 0 {
                 return Err("GetDIBits failed".into());
             }
-            crate::common::ARGBMirror(
-                data.as_ptr(),
-                stride,
-                data1.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-            );
-            crate::common::ARGBRotate(
-                data1.as_ptr(),
-                stride,
-                data.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-                crate::RotationMode::kRotate180,
-            );
             Ok(())
         }
     }

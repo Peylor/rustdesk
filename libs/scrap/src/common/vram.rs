@@ -54,41 +54,46 @@ pub struct VRamEncoder {
     bitrate: u32,
 }
 
+impl VRamEncoder {
+    pub fn new_with_fps(config: VRamEncoderConfig, fps: u32) -> ResultType<Self> {
+        let bitrate = Self::bitrate(
+            config.feature.data_format,
+            config.width,
+            config.height,
+            config.quality,
+        );
+        let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+        let initial_fps = fps.clamp(30, 240) as i32;
+        let ctx = EncodeContext {
+            f: config.feature.clone(),
+            d: DynamicContext {
+                device: Some(config.device.device),
+                width: config.width as _,
+                height: config.height as _,
+                kbitrate: bitrate as _,
+                framerate: initial_fps,
+                gop,
+            },
+        };
+        match Encoder::new(ctx.clone()) {
+            Ok(encoder) => Ok(VRamEncoder {
+                encoder,
+                ctx,
+                format: config.feature.data_format,
+                bitrate,
+            }),
+            Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
+        }
+    }
+}
+
 impl EncoderApi for VRamEncoder {
     fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
     where
         Self: Sized,
     {
         match cfg {
-            EncoderCfg::VRAM(config) => {
-                let bitrate = Self::bitrate(
-                    config.feature.data_format,
-                    config.width,
-                    config.height,
-                    config.quality,
-                );
-                let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
-                let ctx = EncodeContext {
-                    f: config.feature.clone(),
-                    d: DynamicContext {
-                        device: Some(config.device.device),
-                        width: config.width as _,
-                        height: config.height as _,
-                        kbitrate: bitrate as _,
-                        framerate: 30,
-                        gop,
-                    },
-                };
-                match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(VRamEncoder {
-                        encoder,
-                        ctx,
-                        format: config.feature.data_format,
-                        bitrate,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
-                }
-            }
+            EncoderCfg::VRAM(config) => Self::new_with_fps(config, 60),
             _ => Err(anyhow!("encoder type mismatch")),
         }
     }
@@ -178,6 +183,16 @@ impl EncoderApi for VRamEncoder {
         Ok(())
     }
 
+    fn set_framerate(&mut self, fps: u32) -> ResultType<()> {
+        let target = fps.clamp(1, 240) as i32;
+        if target != self.ctx.d.framerate {
+            if self.encoder.set_framerate(target).is_ok() {
+                self.ctx.d.framerate = target;
+            }
+        }
+        Ok(())
+    }
+
     fn bitrate(&self) -> u32 {
         self.bitrate
     }
@@ -201,29 +216,61 @@ impl EncoderApi for VRamEncoder {
 
 impl VRamEncoder {
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
-        let v: Vec<_> = Self::available(format)
-            .drain(..)
+        Self::try_get_for_service(device, format, None)
+    }
+
+    pub fn try_get_for_service(
+        device: &AdapterDevice,
+        format: CodecFormat,
+        video_service_name: Option<&str>,
+    ) -> Option<FeatureContext> {
+        let all = Self::available_for_service(format, video_service_name);
+        let v: Vec<_> = all
+            .iter()
             .filter(|e| e.luid == device.luid)
+            .cloned()
             .collect();
-        if v.len() > 0 {
+        if !v.is_empty() {
             // prefer ffmpeg
             if let Some(ctx) = v.iter().find(|c| c.driver == Driver::FFMPEG) {
                 return Some(ctx.clone());
             }
             Some(v[0].clone())
         } else {
+            #[cfg(windows)]
+            if device.luid != 0 && !all.is_empty() {
+                let cached_luids: Vec<i64> = all.iter().map(|e| e.luid).collect();
+                crate::hwcodec::trigger_stale_luid_reprobe(device.luid, &cached_luids);
+            }
             None
         }
     }
 
     pub fn available(format: CodecFormat) -> Vec<FeatureContext> {
+        Self::available_for_service(format, None)
+    }
+
+    pub fn available_for_service(
+        format: CodecFormat,
+        video_service_name: Option<&str>,
+    ) -> Vec<FeatureContext> {
         let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap().clone();
-        if !fallbacks.is_empty() {
+        if let Some(svc) = video_service_name {
+            if fallbacks.contains(svc) {
+                log::info!("vram disabled for {svc} due to GDI fallback");
+                return vec![];
+            }
+        } else if !fallbacks.is_empty() {
             log::info!("fallback gdi displays not empty: {fallbacks:?}");
             return vec![];
         }
         let not_use = ENOCDE_NOT_USE.lock().unwrap().clone();
-        if not_use.values().any(|not_use| *not_use) {
+        if let Some(svc) = video_service_name {
+            if not_use.get(svc).copied().unwrap_or(false) {
+                log::info!("vram disabled for {svc} by not_use flag");
+                return vec![];
+            }
+        } else if not_use.values().any(|not_use| *not_use) {
             log::info!("currently not use vram encoders: {not_use:?}");
             return vec![];
         }
@@ -290,10 +337,12 @@ impl VRamEncoder {
 
     pub fn set_not_use(video_service_name: String, not_use: bool) {
         log::info!("set {video_service_name} not use vram encode to {not_use}");
-        ENOCDE_NOT_USE
-            .lock()
-            .unwrap()
-            .insert(video_service_name, not_use);
+        let mut map = ENOCDE_NOT_USE.lock().unwrap();
+        if not_use {
+            map.insert(video_service_name, true);
+        } else {
+            map.remove(&video_service_name);
+        }
     }
 
     pub fn set_fallback_gdi(video_service_name: String, fallback: bool) {

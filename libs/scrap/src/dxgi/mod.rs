@@ -85,6 +85,13 @@ impl ActiveWgc {
             ActiveWgc::Ipc(c) => c.probe_health(),
         }
     }
+
+    fn release_acquired_slot(&mut self) -> io::Result<()> {
+        match self {
+            ActiveWgc::InProcess(_) => Ok(()),
+            ActiveWgc::Ipc(c) => c.release_acquired_slot(),
+        }
+    }
 }
 
 pub struct Capturer {
@@ -806,14 +813,41 @@ impl Capturer {
                     if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                         source = self.tonemap(src_tex, &desc, true, false)?;
                         (*source).GetDesc(&mut desc);
+                        // Tonemap already copied from `src_tex` into `hdr`'s SDR texture.
+                        if let Some(wgc) = self.wgc.as_mut() {
+                            wgc.release_acquired_slot()?;
+                        }
                     }
                     if desc.Width as usize != self.width || desc.Height as usize != self.height {
+                        if let Some(wgc) = self.wgc.as_mut() {
+                            let _ = wgc.release_acquired_slot();
+                        }
                         return Err(io::ErrorKind::ConnectionReset.into());
                     }
-                    self.surface = ComPtr(self.copy_to_staging_surface(source, &desc)?);
+                    self.surface = match self.copy_to_staging_surface(source, &desc) {
+                        Ok(surf) => ComPtr(surf),
+                        Err(err) => {
+                            if let Some(wgc) = self.wgc.as_mut() {
+                                let _ = wgc.release_acquired_slot();
+                            }
+                            return Err(err);
+                        }
+                    };
+                    // Staging CopyResource is already queued on `self.context`; release the
+                    // shared WGC IPC slot as soon as `Map()` synchronizes GPU reads below,
+                    // or explicitly on next `release_frame()`.
                     let mut rect: DXGI_MAPPED_RECT = mem::zeroed();
-                    wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
+                    if let Err(err) = wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ)) {
+                        self.surface = ComPtr(ptr::null_mut());
+                        if let Some(wgc) = self.wgc.as_mut() {
+                            let _ = wgc.release_acquired_slot();
+                        }
+                        return Err(err);
+                    }
                     self.frame_state = FrameState::Mapped;
+                    if let Some(wgc) = self.wgc.as_mut() {
+                        let _ = wgc.release_acquired_slot();
+                    }
                     if rect.pBits.is_null()
                         || rect.Pitch <= 0
                         || (rect.Pitch as usize) < self.width * 4
@@ -881,14 +915,24 @@ impl Capturer {
                 let delivered = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                     let converted = self.tonemap(src_tex, &desc, true, true)?;
                     (*converted).GetDesc(&mut desc);
+                    // Tonemap has already consumed `src_tex` into `hdr`'s SDR texture.
+                    if let Some(wgc) = self.wgc.as_mut() {
+                        wgc.release_acquired_slot()?;
+                    }
                     converted
                 } else {
                     src_tex
                 };
                 if desc.Width as usize != self.width || desc.Height as usize != self.height {
+                    if let Some(wgc) = self.wgc.as_mut() {
+                        let _ = wgc.release_acquired_slot();
+                    }
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
                 if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) == 0 {
+                    if let Some(wgc) = self.wgc.as_mut() {
+                        let _ = wgc.release_acquired_slot();
+                    }
                     return Err(io::ErrorKind::Unsupported.into());
                 }
                 (*delivered).AddRef();
@@ -1043,6 +1087,11 @@ impl Capturer {
         // to satisfy Microsoft's DXGI Desktop Duplication contract, and always unmap
         // staging surfaces even when WGC is active (`duplication` is null).
         self.texture = ComPtr(ptr::null_mut());
+        if let Some(wgc) = self.wgc.as_mut() {
+            if let Err(err) = wgc.release_acquired_slot() {
+                first_error = Some(err);
+            }
+        }
         unsafe {
             if self.frame_state == FrameState::Mapped {
                 let result = if self.fastlane {

@@ -42,6 +42,40 @@ lazy_static::lazy_static! {
     static ref CONFIG_SET_BY_IPC: std::sync::Arc<std::sync::Mutex<bool>> = Default::default();
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+lazy_static::lazy_static! {
+    static ref CHECK_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ref CHECK_SPAWNED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(all(windows, feature = "vram"))]
+    static ref REPROBED_MISSING_LUIDS: std::sync::Mutex<std::collections::HashSet<i64>> = Default::default();
+}
+
+#[cfg(all(windows, feature = "vram"))]
+fn cached_vram_luids_match_live_displays(
+    vram_encode: &[hwcodec::vram::FeatureContext],
+    live_luids: &[i64],
+) -> bool {
+    if vram_encode.is_empty() || live_luids.is_empty() {
+        return true;
+    }
+    live_luids
+        .iter()
+        .any(|live| vram_encode.iter().any(|f| f.luid == *live))
+}
+
+#[cfg(all(windows, feature = "vram"))]
+fn live_display_adapter_luids() -> Vec<i64> {
+    crate::Display::all()
+        .map(|displays| {
+            displays
+                .iter()
+                .filter_map(|d| d.adapter_luid())
+                .filter(|&luid| luid != 0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone)]
 pub struct HwRamEncoderConfig {
     pub name: String,
@@ -60,53 +94,57 @@ pub struct HwRamEncoder {
     config: HwRamEncoderConfig,
 }
 
+impl HwRamEncoder {
+    pub fn new_with_fps(config: HwRamEncoderConfig, fps: u32) -> ResultType<Self> {
+        let rc = Self::rate_control(&config);
+        let mut bitrate =
+            Self::bitrate(&config.name, config.width, config.height, config.quality);
+        bitrate = Self::check_bitrate_range(&config, bitrate);
+        let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+        let ctx = EncodeContext {
+            name: config.name.clone(),
+            mc_name: config.mc_name.clone(),
+            width: config.width as _,
+            height: config.height as _,
+            pixfmt: DEFAULT_PIXFMT,
+            align: HW_STRIDE_ALIGN as _,
+            kbs: bitrate as i32,
+            fps: fps.clamp(DEFAULT_FPS as u32, 240) as i32,
+            gop,
+            quality: DEFAULT_HW_QUALITY,
+            rc,
+            q: -1,
+            thread_count: codec_thread_num(16) as _, // ffmpeg's thread_count is used for cpu
+        };
+        let format = match Encoder::format_from_name(config.name.clone()) {
+            Ok(format) => format,
+            Err(_) => {
+                return Err(anyhow!(format!(
+                    "failed to get format from name:{}",
+                    config.name
+                )))
+            }
+        };
+        match Encoder::new(ctx.clone()) {
+            Ok(encoder) => Ok(HwRamEncoder {
+                encoder,
+                format,
+                pixfmt: ctx.pixfmt,
+                bitrate,
+                config,
+            }),
+            Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
+        }
+    }
+}
+
 impl EncoderApi for HwRamEncoder {
     fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
     where
         Self: Sized,
     {
         match cfg {
-            EncoderCfg::HWRAM(config) => {
-                let rc = Self::rate_control(&config);
-                let mut bitrate =
-                    Self::bitrate(&config.name, config.width, config.height, config.quality);
-                bitrate = Self::check_bitrate_range(&config, bitrate);
-                let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
-                let ctx = EncodeContext {
-                    name: config.name.clone(),
-                    mc_name: config.mc_name.clone(),
-                    width: config.width as _,
-                    height: config.height as _,
-                    pixfmt: DEFAULT_PIXFMT,
-                    align: HW_STRIDE_ALIGN as _,
-                    kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
-                    gop,
-                    quality: DEFAULT_HW_QUALITY,
-                    rc,
-                    q: -1,
-                    thread_count: codec_thread_num(16) as _, // ffmpeg's thread_count is used for cpu
-                };
-                let format = match Encoder::format_from_name(config.name.clone()) {
-                    Ok(format) => format,
-                    Err(_) => {
-                        return Err(anyhow!(format!(
-                            "failed to get format from name:{}",
-                            config.name
-                        )))
-                    }
-                };
-                match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(HwRamEncoder {
-                        encoder,
-                        format,
-                        pixfmt: ctx.pixfmt,
-                        bitrate,
-                        config,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
-                }
-            }
+            EncoderCfg::HWRAM(config) => Self::new_with_fps(config, DEFAULT_FPS as u32),
             _ => Err(anyhow!("encoder type mismatch")),
         }
     }
@@ -522,7 +560,7 @@ struct HwCodecConfig2 {
 impl HwCodecConfig {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set(config: String) {
-        let config = serde_json::from_str(&config).unwrap_or_default();
+        let config: HwCodecConfig = serde_json::from_str(&config).unwrap_or_default();
         log::info!("set hwcodec config");
         log::debug!("{config:?}");
         #[cfg(any(windows, target_os = "macos"))]
@@ -532,8 +570,22 @@ impl HwCodecConfig {
             },
             "_hwcodec",
         );
+        // Remove any LUIDs that now have working VRAM encoders from the
+        // already-reprobed suppression set, while keeping genuinely unsupported
+        // adapters suppressed so hybrid-GPU systems never loop reprobing.
+        #[cfg(all(windows, feature = "vram"))]
+        if !config.vram_encode.is_empty() {
+            if let Ok(mut probed) = REPROBED_MISSING_LUIDS.lock() {
+                for f in &config.vram_encode {
+                    probed.remove(&f.luid);
+                }
+            }
+        }
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        // Refresh negotiated codec capability so an active HWRAM/VPX session can
+        // seamlessly upgrade to freshly probed VRAM/HW encoders.
+        crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
     }
 
     pub fn get() -> HwCodecConfig {
@@ -610,9 +662,31 @@ impl HwCodecConfig {
                 None => {
                     log::info!("try load cached hwcodec config");
                     let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
-                    let c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
+                    let mut c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
                     let new_signature = hwcodec::common::get_gpu_signature();
                     if c.signature == new_signature {
+                        #[cfg(all(windows, feature = "vram"))]
+                        {
+                            // AdapterLuid is boot-ephemeral on Windows while hwcodec's
+                            // GPU signature only hashes static vendor/device/driver fields.
+                            // Drop stale VRAM entries after reboot/driver reset and trigger
+                            // a fresh async probe so zero-copy VRAM encoding recovers.
+                            let live_luids = live_display_adapter_luids();
+                            if !cached_vram_luids_match_live_displays(&c.vram_encode, &live_luids) {
+                                let cached_luids: Vec<i64> =
+                                    c.vram_encode.iter().map(|f| f.luid).collect();
+                                log::info!(
+                                    "cached vram adapter luids {cached_luids:?} do not match live display luids {live_luids:?}; clearing stale vram cache and scheduling reprobe"
+                                );
+                                c.vram_encode.clear();
+                                c.vram_decode.clear();
+                                *CONFIG.lock().unwrap() = Some(c.clone());
+                                if let Some(&first_live) = live_luids.first() {
+                                    trigger_stale_luid_reprobe(first_live, &cached_luids);
+                                }
+                                return c;
+                            }
+                        }
                         log::debug!("load cached hwcodec config: {c:?}");
                         *CONFIG.lock().unwrap() = Some(c.clone());
                         c
@@ -718,13 +792,26 @@ pub fn check_available_hwcodec() -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn start_check_process() {
-    if !enable_hwcodec_option() || HwCodecConfig::already_set() {
+fn spawn_check_process_inner() {
+    use hbb_common::allow_err;
+    use std::sync::atomic::Ordering;
+
+    if CHECK_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
-    use hbb_common::allow_err;
-    use std::sync::Once;
-    let f = || {
+
+    struct InProgressReset;
+    impl Drop for InProgressReset {
+        fn drop(&mut self) {
+            CHECK_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+
+    std::thread::spawn(|| {
+        let _guard = InProgressReset;
         if let Ok(exe) = std::env::current_exe() {
             if let Some(_) = exe.file_name().to_owned() {
                 let arg = "--check-hwcodec-config";
@@ -758,9 +845,55 @@ pub fn start_check_process() {
                 }
             }
         };
-    };
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(f);
     });
+}
+
+#[cfg(all(windows, feature = "vram"))]
+pub(crate) fn trigger_stale_luid_reprobe(missing_luid: i64, cached_luids: &[i64]) {
+    use std::sync::atomic::Ordering;
+    if missing_luid == 0 || !enable_hwcodec_option() {
+        return;
+    }
+    // Only the IPC-owning process that legitimately invokes `start_check_process()`
+    // (i.e. `--server` or portable UI) should spawn `--check-hwcodec-config`;
+    // avoid spawning from helper/test/child processes or `--check-hwcodec-config` itself.
+    if !CHECK_SPAWNED_ONCE.load(Ordering::Acquire) {
+        return;
+    }
+    let should_probe = {
+        let mut probed = match REPROBED_MISSING_LUIDS.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if probed.contains(&missing_luid) {
+            false
+        } else {
+            if probed.len() >= 64 {
+                probed.clear();
+            }
+            probed.insert(missing_luid);
+            true
+        }
+    };
+    if should_probe {
+        log::info!(
+            "vram encoder luid mismatch: live display luid={missing_luid} not in cached {cached_luids:?}; triggering one-shot hwcodec reprobe"
+        );
+        *CONFIG_SET_BY_IPC.lock().unwrap() = false;
+        spawn_check_process_inner();
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn start_check_process() {
+    use std::sync::atomic::Ordering;
+    if !enable_hwcodec_option() || HwCodecConfig::already_set() {
+        return;
+    }
+    if CHECK_SPAWNED_ONCE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        spawn_check_process_inner();
+    }
 }

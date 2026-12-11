@@ -46,7 +46,7 @@ use winapi::{
     um::{
         d3d11::{
             D3D11CreateDevice, ID3D11Asynchronous, ID3D11Device, ID3D11DeviceContext, ID3D11Query,
-            ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_QUERY_DESC,
             D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
             D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, IID_ID3D11Texture2D,
@@ -1306,7 +1306,9 @@ pub(crate) fn wgc_ipc_cooldown_expired_and_ready(device_name: &str) -> bool {
             let _ = schedule_wgc_ipc_recovery(device_name, "user_token_unavailable", false);
             return false;
         };
-        if let Some(hung_svc) = find_stop_pending_capture_service(&api, user_token.raw()) {
+        if let Some(hung_svc) =
+            find_stop_pending_capture_service(&api, user_token.raw(), session_id)
+        {
             let cooldown = record_wgc_ipc_backoff(device_name, "CaptureService_STOP_PENDING");
             log::warn!(
                 "Detected {hung_svc} still in SERVICE_STOP_PENDING on GDI recovery check ({device_name}); extending WGC backoff by {}s",
@@ -1318,17 +1320,23 @@ pub(crate) fn wgc_ipc_cooldown_expired_and_ready(device_name: &str) -> bool {
     true
 }
 
-/// Evaluates enumerated active `CaptureService*` `(name, dwCurrentState)` pairs
-/// against optional target logon LUID hex suffixes. Returns the matching hung
-/// service name if it is in `SERVICE_STOP_PENDING`.
+/// Evaluates enumerated active `CaptureService*` `(name, dwCurrentState, session_id)`
+/// entries against the target interactive `session_id` and logon LUID hex suffixes.
+/// Returns the matching hung service name if it is in `SERVICE_STOP_PENDING`.
+///
+/// Matching by `ProcessIdToSessionId(dwProcessId)` catches user-service instances
+/// whose SCM LUID suffix differs from the active token's authentication LUID
+/// (for example after UAC split-token, fast-user-switch, or secondary logon),
+/// while still isolating other Terminal Services sessions.
 fn match_capture_service_stop_pending<'a>(
-    services: &[(&'a str, DWORD)],
+    services: &[(&'a str, DWORD, Option<DWORD>)],
+    target_session_id: DWORD,
     target_luid_suffixes: &[String],
 ) -> Option<&'a str> {
-    let capture_svcs: Vec<(&'a str, DWORD)> = services
+    let capture_svcs: Vec<(&'a str, DWORD, Option<DWORD>)> = services
         .iter()
         .copied()
-        .filter(|(name, _)| {
+        .filter(|(name, _, _)| {
             name.eq_ignore_ascii_case("CaptureService")
                 || name
                     .get(..15)
@@ -1338,23 +1346,43 @@ fn match_capture_service_stop_pending<'a>(
     if capture_svcs.is_empty() {
         return None;
     }
+    if target_session_id != 0 {
+        for &(name, state, svc_session) in &capture_svcs {
+            if state == SERVICE_STOP_PENDING && svc_session == Some(target_session_id) {
+                return Some(name);
+            }
+        }
+    }
     if !target_luid_suffixes.is_empty() {
-        for &(name, state) in &capture_svcs {
+        for &(name, state, svc_session) in &capture_svcs {
+            if state != SERVICE_STOP_PENDING {
+                continue;
+            }
+            if target_session_id != 0
+                && svc_session.map_or(false, |sid| sid != 0 && sid != target_session_id)
+            {
+                continue;
+            }
             if let Some(suffix) = name.get(15..) {
                 if target_luid_suffixes
                     .iter()
                     .any(|t| suffix.eq_ignore_ascii_case(t))
-                    && state == SERVICE_STOP_PENDING
                 {
                     return Some(name);
                 }
-            } else if name.eq_ignore_ascii_case("CaptureService") && state == SERVICE_STOP_PENDING {
+            } else if name.eq_ignore_ascii_case("CaptureService") {
                 return Some(name);
             }
         }
         return None;
     }
-    if capture_svcs.len() == 1 && capture_svcs[0].1 == SERVICE_STOP_PENDING {
+    if capture_svcs.len() == 1
+        && capture_svcs[0].1 == SERVICE_STOP_PENDING
+        && (target_session_id == 0
+            || capture_svcs[0]
+                .2
+                .map_or(true, |sid| sid == 0 || sid == target_session_id))
+    {
         return Some(capture_svcs[0].0);
     }
     None
@@ -1422,6 +1450,7 @@ unsafe fn wide_ptr_to_string(p: LPCWSTR) -> Option<String> {
 unsafe fn find_stop_pending_capture_service(
     api: &Win32IpcApi,
     user_token: HANDLE,
+    target_session_id: DWORD,
 ) -> Option<String> {
     let (open_scm, enum_svcs, close_scm) = match (
         api.open_sc_manager_w,
@@ -1466,7 +1495,7 @@ unsafe fn find_stop_pending_capture_service(
     let entry_size = mem::size_of::<EnumServiceStatusProcessW>();
     let max_entries = buf_byte_len / entry_size;
 
-    let mut owned_names: Vec<(String, DWORD)> = Vec::new();
+    let mut owned_services: Vec<(String, DWORD, Option<DWORD>)> = Vec::new();
     resume_handle = 0;
     for _ in 0..16 {
         services_returned = 0;
@@ -1498,7 +1527,22 @@ unsafe fn find_stop_pending_capture_service(
                         .get(..15)
                         .map_or(false, |p| p.eq_ignore_ascii_case("CaptureService_"))
                 {
-                    owned_names.push((name, entry.service_status_process.dw_current_state));
+                    let svc_pid = entry.service_status_process.dw_process_id;
+                    let svc_session = if svc_pid != 0 {
+                        let mut sid: DWORD = 0;
+                        if (api.process_id_to_session_id)(svc_pid, &mut sid) != FALSE {
+                            Some(sid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    owned_services.push((
+                        name,
+                        entry.service_status_process.dw_current_state,
+                        svc_session,
+                    ));
                 }
             }
         }
@@ -1506,15 +1550,16 @@ unsafe fn find_stop_pending_capture_service(
             break;
         }
     }
-    if owned_names.is_empty() {
+    if owned_services.is_empty() {
         return None;
     }
     let target_luids = collect_user_luid_suffixes(api, user_token);
-    let borrowed: Vec<(&str, DWORD)> = owned_names
+    let borrowed: Vec<(&str, DWORD, Option<DWORD>)> = owned_services
         .iter()
-        .map(|(n, st)| (n.as_str(), *st))
+        .map(|(n, st, sid)| (n.as_str(), *st, *sid))
         .collect();
-    match_capture_service_stop_pending(&borrowed, &target_luids).map(|s| s.to_string())
+    match_capture_service_stop_pending(&borrowed, target_session_id, &target_luids)
+        .map(|s| s.to_string())
 }
 
 // --- Cross-Device D3D11_QUERY_EVENT Fence ---
@@ -2116,13 +2161,12 @@ unsafe fn spawn_user_helper(
 
 pub struct WgcIpcCapturer {
     api: Win32IpcApi,
-    output_textures: [ComPtr<ID3D11Texture2D>; 2],
-    output_slot: usize,
     shared_textures: [ComPtr<ID3D11Texture2D>; 2],
+    shared_descs: [D3D11_TEXTURE2D_DESC; 2],
+    held_slot: Option<u8>,
     event_query: ComPtr<ID3D11Query>,
     context: ComPtr<ID3D11DeviceContext>,
     device: ComPtr<ID3D11Device>,
-    output_desc: D3D11_TEXTURE2D_DESC,
     pipe: Option<OwnedHandle>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
@@ -2216,7 +2260,9 @@ impl WgcIpcCapturer {
             }
 
             let user_token = acquire_session_user_token(&api, session_id)?;
-            if let Some(hung_svc) = find_stop_pending_capture_service(&api, user_token.raw()) {
+            if let Some(hung_svc) =
+                find_stop_pending_capture_service(&api, user_token.raw(), session_id)
+            {
                 let cooldown = record_wgc_ipc_backoff(device_name, "CaptureService_STOP_PENDING");
                 log::warn!(
                     "Detected {hung_svc} in SERVICE_STOP_PENDING; skipping WGC helper spawn ({device_name}) for {}s to prevent DCOM/RPC pile-up",
@@ -2456,41 +2502,21 @@ impl WgcIpcCapturer {
                 (s0, s1)
             };
 
-            let mut out_desc = D3D11_TEXTURE2D_DESC {
-                Width: ready.width,
-                Height: ready.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: ready.format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED,
-            };
-            let mut output_textures: [ComPtr<ID3D11Texture2D>; 2] =
-                [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
-            for slot in output_textures.iter_mut() {
-                let mut out_tex: *mut ID3D11Texture2D = ptr::null_mut();
-                let mut hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
-                if hr_out != S_OK || out_tex.is_null() {
-                    log::warn!(
-                        "WGC IPC output CreateTexture2D with MISC_SHARED failed (hr={hr_out:#x}); falling back to non-shared texture"
-                    );
-                    out_desc.MiscFlags = 0;
-                    out_tex = ptr::null_mut();
-                    hr_out = (*device).CreateTexture2D(&out_desc, ptr::null(), &mut out_tex);
-                }
-                if hr_out != S_OK || out_tex.is_null() {
+            let mut shared_descs: [D3D11_TEXTURE2D_DESC; 2] = [mem::zeroed(), mem::zeroed()];
+            (*shared0.0).GetDesc(&mut shared_descs[0]);
+            (*shared1.0).GetDesc(&mut shared_descs[1]);
+            // Ensure opened shared textures advertise MISC_SHARED and match negotiated geometry.
+            for desc in &mut shared_descs {
+                if desc.Width != ready.width || desc.Height != ready.height || desc.Format != ready.format {
                     return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("WGC IPC output CreateTexture2D failed: {hr_out:#x}"),
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "WGC IPC shared texture desc mismatch: {}x{} fmt={} vs {}x{} fmt={}",
+                            desc.Width, desc.Height, desc.Format, ready.width, ready.height, ready.format
+                        ),
                     ));
                 }
-                *slot = ComPtr(out_tex);
+                desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
             }
             let event_query = create_event_query(device)?;
 
@@ -2513,9 +2539,8 @@ impl WgcIpcCapturer {
                 context: ComPtr(context),
                 event_query,
                 shared_textures: [shared0, shared1],
-                output_textures,
-                output_slot: 0,
-                output_desc: out_desc,
+                shared_descs,
+                held_slot: None,
                 pipe: Some(pipe),
                 read_event,
                 write_event,
@@ -2571,6 +2596,7 @@ impl WgcIpcCapturer {
 
     fn shutdown_helper(&mut self) {
         // Close pipe first so helper's reader thread sees EOF and exits cleanly.
+        self.held_slot = None;
         self.pipe = None;
         if let Some(child) = self.child_process.as_ref() {
             unsafe {
@@ -2581,7 +2607,6 @@ impl WgcIpcCapturer {
         self._job = None;
         self.child_process = None;
         self.shared_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
-        self.output_textures = [ComPtr(ptr::null_mut()), ComPtr(ptr::null_mut())];
         self.event_query = ComPtr(ptr::null_mut());
         unsafe {
             if !self.context.is_null() {
@@ -2591,7 +2616,7 @@ impl WgcIpcCapturer {
     }
 
     pub fn fallback_to_sdr(&mut self) -> io::Result<()> {
-        if self.output_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+        if self.shared_descs[0].Format == DXGI_FORMAT_B8G8R8A8_UNORM {
             return Ok(());
         }
         // Tear down the existing helper and its shared texture ring first so
@@ -2610,7 +2635,28 @@ impl WgcIpcCapturer {
         Ok(())
     }
 
+    /// Releases the previously acquired shared ping-pong slot back to `--wgc-helper`
+    /// once the consumer's GPU reads (encoder `VideoProcessorBlt`, HDR tone-map, or
+    /// staging copy) submitted on `self.context` have completed.
+    pub fn release_acquired_slot(&mut self) -> io::Result<()> {
+        let Some(slot) = self.held_slot.take() else {
+            return Ok(());
+        };
+        let Some(pipe) = self.pipe.as_ref().map(|p| p.raw()) else {
+            return Ok(());
+        };
+        unsafe {
+            if gpu_fence_wait(&self.api, self.device.0, self.context.0, self.event_query.0).is_err()
+            {
+                return Err(self.poison_pipe());
+            }
+            self.send_ack(pipe, slot)?;
+        }
+        Ok(())
+    }
+
     fn poison_pipe(&mut self) -> io::Error {
+        self.held_slot = None;
         self.pipe = None;
         io::ErrorKind::ConnectionReset.into()
     }
@@ -2654,10 +2700,9 @@ impl WgcIpcCapturer {
                 return Err(self.poison_pipe());
             }
         }
-        let pipe = match self.pipe.as_ref() {
-            Some(p) => p.raw(),
-            None => return Err(io::ErrorKind::ConnectionReset.into()),
-        };
+        if self.pipe.is_none() {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
 
         let effective_timeout = if self.received_first_frame {
             timeout_ms.max(1)
@@ -2667,6 +2712,15 @@ impl WgcIpcCapturer {
         self.attempted_acquire = true;
 
         unsafe {
+            // Release any slot still held from the prior frame before blocking for the next
+            // frame, in case the caller did not invoke `release_acquired_slot()` explicitly.
+            if self.held_slot.is_some() {
+                self.release_acquired_slot()?;
+            }
+            let pipe = match self.pipe.as_ref() {
+                Some(p) => p.raw(),
+                None => return Err(io::ErrorKind::ConnectionReset.into()),
+            };
             let mut latest = self.read_one_frame_msg(pipe, effective_timeout)?;
 
             // Drain any newer queued frames immediately so latency stays minimal.
@@ -2690,32 +2744,27 @@ impl WgcIpcCapturer {
             }
 
             let slot = latest.slot as usize;
-            if slot >= 2
-                || latest.width != self.output_desc.Width
-                || latest.height != self.output_desc.Height
-                || latest.format != self.output_desc.Format
+            if slot >= 2 {
+                return Err(self.poison_pipe());
+            }
+            let slot_desc = self.shared_descs[slot];
+            if latest.width != slot_desc.Width
+                || latest.height != slot_desc.Height
+                || latest.format != slot_desc.Format
             {
                 return Err(self.poison_pipe());
             }
 
-            let out_slot = self.output_slot;
-            self.output_slot ^= 1;
-            let out_tex = self.output_textures[out_slot].0;
-            (*self.context.0).CopyResource(
-                out_tex as *mut ID3D11Resource,
-                self.shared_textures[slot].0 as *mut ID3D11Resource,
-            );
-            if gpu_fence_wait(&self.api, self.device.0, self.context.0, self.event_query.0).is_err()
-            {
-                return Err(self.poison_pipe());
-            }
-            self.send_ack(pipe, latest.slot)?;
+            // Pass the shared ping-pong texture directly to the encoder/tonemapper/staging
+            // consumer without an extra full-frame VRAM CopyResource, holding the slot busy
+            // until the caller finishes GPU reads and calls `release_acquired_slot()`.
+            self.held_slot = Some(latest.slot);
 
             if !self.received_first_frame {
                 reset_wgc_ipc_backoff(&self.device_name);
                 self.received_first_frame = true;
             }
-            Ok((out_tex, self.output_desc))
+            Ok((self.shared_textures[slot].0, slot_desc))
         }
     }
 
@@ -3736,15 +3785,27 @@ mod tests {
         // Exact LUID match catches StopPending
         assert_eq!(
             match_capture_service_stop_pending(
-                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING)],
+                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING, Some(1))],
+                1,
                 &["9ccc7".to_string()],
+            ),
+            Some("CaptureService_9ccc7")
+        );
+        // Same interactive session catches StopPending even when SCM suffix LUID
+        // does not match the current user token's logon LUID (split-token / relogon)
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING, Some(1))],
+                1,
+                &["44005".to_string(), "43f0c".to_string()],
             ),
             Some("CaptureService_9ccc7")
         );
         // Running service never trips
         assert_eq!(
             match_capture_service_stop_pending(
-                &[("CaptureService_9ccc7", RUNNING)],
+                &[("CaptureService_9ccc7", RUNNING, Some(1))],
+                1,
                 &["9ccc7".to_string()],
             ),
             None
@@ -3753,9 +3814,10 @@ mod tests {
         assert_eq!(
             match_capture_service_stop_pending(
                 &[
-                    ("CaptureService_9ccc7", RUNNING),
-                    ("CaptureService_dead1", SERVICE_STOP_PENDING),
+                    ("CaptureService_9ccc7", RUNNING, Some(1)),
+                    ("CaptureService_dead1", SERVICE_STOP_PENDING, Some(2)),
                 ],
+                1,
                 &["9ccc7".to_string()],
             ),
             None
@@ -3764,7 +3826,8 @@ mod tests {
         // even when current session's CaptureService is not yet active.
         assert_eq!(
             match_capture_service_stop_pending(
-                &[("CaptureService_dead1", SERVICE_STOP_PENDING)],
+                &[("CaptureService_dead1", SERVICE_STOP_PENDING, Some(2))],
+                1,
                 &["9ccc7".to_string()],
             ),
             None
@@ -3773,20 +3836,31 @@ mod tests {
         assert_eq!(
             match_capture_service_stop_pending(
                 &[
-                    ("CaptureService_9ccc7", RUNNING),
-                    ("CaptureService_a1b2c", SERVICE_STOP_PENDING),
+                    ("CaptureService_9ccc7", RUNNING, None),
+                    ("CaptureService_a1b2c", SERVICE_STOP_PENDING, None),
                 ],
+                1,
                 &["9ccc7".to_string(), "a1b2c".to_string()],
             ),
             Some("CaptureService_a1b2c")
         );
-        // Single interactive session fallback when LUID unavailable
+        // Single interactive session fallback when LUID & PID session unavailable
         assert_eq!(
             match_capture_service_stop_pending(
-                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING)],
+                &[("CaptureService_9ccc7", SERVICE_STOP_PENDING, None)],
+                1,
                 &[],
             ),
             Some("CaptureService_9ccc7")
+        );
+        // Single hung service belonging to another session must NOT trip fallback
+        assert_eq!(
+            match_capture_service_stop_pending(
+                &[("CaptureService_dead1", SERVICE_STOP_PENDING, Some(2))],
+                1,
+                &[],
+            ),
+            None
         );
     }
 

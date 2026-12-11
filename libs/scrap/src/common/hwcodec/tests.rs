@@ -128,3 +128,63 @@ fn cached_sdk_entries_are_ignored_before_check_completes() {
         cached.vram_encode.len()
     );
 }
+
+#[test]
+fn stale_vram_luid_matcher_and_per_service_isolation() {
+    use super::cached_vram_luids_match_live_displays;
+
+    // Empty cached or empty live list is treated as inconclusive (do not clobber).
+    assert!(cached_vram_luids_match_live_displays(&[], &[67688]));
+    let stale = vec![
+        FeatureContext {
+            driver: Driver::FFMPEG,
+            vendor: Driver::NV,
+            luid: 68395,
+            data_format: DataFormat::H265,
+        },
+        FeatureContext {
+            driver: Driver::FFMPEG,
+            vendor: Driver::AMF,
+            luid: 74192,
+            data_format: DataFormat::H265,
+        },
+    ];
+    assert!(cached_vram_luids_match_live_displays(&stale, &[]));
+    // Boot-ephemeral LUID mismatch after reboot must be detected.
+    assert!(!cached_vram_luids_match_live_displays(&stale, &[67688]));
+    // Matching live adapter LUID passes.
+    assert!(cached_vram_luids_match_live_displays(&stale, &[74192]));
+
+    // Per-service isolation: fallback/not_use on monitor1 must not block monitor0.
+    let _restore = RestoreConfig {
+        config: CONFIG.lock().unwrap().take(),
+        set_by_ipc: mem::replace(&mut *CONFIG_SET_BY_IPC.lock().unwrap(), false),
+        options: mem::take(&mut *OVERWRITE_SETTINGS.write().unwrap()),
+        local_options: mem::take(&mut *OVERWRITE_LOCAL_SETTINGS.write().unwrap()),
+    };
+    OVERWRITE_SETTINGS
+        .write()
+        .unwrap()
+        .insert(OPTION_ENABLE_HWCODEC.into(), "Y".into());
+    let mut cfg = HwCodecConfig::default();
+    cfg.ram_encode.push(CodecInfo {
+        format: DataFormat::H265,
+        ..Default::default()
+    });
+    add_backend(&mut cfg, Driver::FFMPEG, Driver::NV, DataFormat::H265);
+    *CONFIG.lock().unwrap() = Some(cfg);
+
+    let dev = AdapterDevice {
+        luid: 1,
+        ..Default::default()
+    };
+    VRamEncoder::set_fallback_gdi("monitor1_test".to_owned(), true);
+    assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor1_test")).is_none());
+    assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor0_test")).is_some());
+    VRamEncoder::set_fallback_gdi("monitor1_test".to_owned(), false);
+
+    VRamEncoder::set_not_use("monitor1_test".to_owned(), true);
+    assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor1_test")).is_none());
+    assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor0_test")).is_some());
+    VRamEncoder::set_not_use("monitor1_test".to_owned(), false);
+}
