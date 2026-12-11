@@ -647,8 +647,10 @@ pub mod server {
                         c = None;
                         continue;
                     }
+                    // Keep portable shared-memory GDI polling bounded at upstream's 8ms floor
+                    // (~120 FPS) so raising video_qos::MAX_FPS to 500 does not spin portable IPC.
                     if timeout_ms != last_timeout_ms
-                        && timeout_ms >= 1000 / video_qos::MAX_FPS as i32
+                        && timeout_ms >= (1000 / video_qos::MAX_FPS as i32).max(8)
                         && timeout_ms <= 1000 / video_qos::MIN_FPS as i32
                     {
                         last_timeout_ms = timeout_ms;

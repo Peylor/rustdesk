@@ -180,7 +180,7 @@ mod win_pacer {
                 if p.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, FnCreateWaitableTimerExW>(p))
+                    Some(std::mem::transmute_copy::<_, FnCreateWaitableTimerExW>(&p))
                 }
             } else {
                 None
@@ -190,7 +190,7 @@ mod win_pacer {
                 if p.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, FnSetWaitableTimer>(p))
+                    Some(std::mem::transmute_copy::<_, FnSetWaitableTimer>(&p))
                 }
             } else {
                 None
@@ -200,7 +200,7 @@ mod win_pacer {
                 if p.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, FnTimePeriod>(p))
+                    Some(std::mem::transmute_copy::<_, FnTimePeriod>(&p))
                 }
             } else {
                 None
@@ -210,7 +210,7 @@ mod win_pacer {
                 if p.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<_, FnTimePeriod>(p))
+                    Some(std::mem::transmute_copy::<_, FnTimePeriod>(&p))
                 }
             } else {
                 None
@@ -1140,6 +1140,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 && !encoder.input_texture()
                 && matches!(codec_format, CodecFormat::H264 | CodecFormat::H265)
                 && scrap::codec::enable_vram_option(true)
+                && !VRamEncoder::is_disabled_for_service(Some(&sp.name()))
                 && VRamEncoder::try_get_for_service(&c.device(), codec_format, Some(&sp.name()))
                     .is_some()
             {

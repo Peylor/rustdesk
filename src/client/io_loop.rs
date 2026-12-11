@@ -1609,7 +1609,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // Scale benign burst slack with effective FPS (min of custom_fps & decode_fps) so
         // 240-500 FPS micro-bursts (~16ms) do not trigger sticky downward ratcheting, while
         // slow decoders or <= 119 FPS streams keep exact upstream `len > 1`.
-        let queue_burst_slack = (std::cmp::min(custom_fps, min_decode_fps) / 60).clamp(1, 8);
+        let queue_burst_slack = high_fps_queue_burst_slack(custom_fps, min_decode_fps);
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
@@ -3332,6 +3332,11 @@ mod cursor_dedupe_tests {
     }
 }
 
+#[inline]
+fn high_fps_queue_burst_slack(custom_fps: usize, min_decode_fps: usize) -> usize {
+    (std::cmp::min(custom_fps, min_decode_fps) / 60).clamp(1, 8)
+}
+
 #[cfg(test)]
 mod kept_cursor_tests {
     use super::*;
@@ -3357,5 +3362,17 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+
+    #[test]
+    fn high_fps_queue_burst_slack_preserves_legacy_and_scales_to_500_fps() {
+        assert_eq!(high_fps_queue_burst_slack(30, 60), 1);
+        assert_eq!(high_fps_queue_burst_slack(60, 60), 1);
+        assert_eq!(high_fps_queue_burst_slack(119, 119), 1);
+        assert_eq!(high_fps_queue_burst_slack(120, 120), 2);
+        assert_eq!(high_fps_queue_burst_slack(240, 240), 4);
+        assert_eq!(high_fps_queue_burst_slack(500, 500), 8);
+        assert_eq!(high_fps_queue_burst_slack(500, 60), 1);
+        assert_eq!(high_fps_queue_burst_slack(1000, 1000), 8);
     }
 }

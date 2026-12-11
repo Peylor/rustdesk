@@ -255,8 +255,7 @@ impl VRamEncoder {
         }
     }
 
-    #[cfg(windows)]
-    fn is_disabled_for_service(video_service_name: Option<&str>) -> bool {
+    pub fn is_disabled_for_service(video_service_name: Option<&str>) -> bool {
         let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap();
         let fallback_blocked = match video_service_name {
             Some(svc) => fallbacks.contains(svc),
@@ -284,21 +283,21 @@ impl VRamEncoder {
         let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap().clone();
         if let Some(svc) = video_service_name {
             if fallbacks.contains(svc) {
-                log::info!("vram disabled for {svc} due to GDI fallback");
+                log::trace!("vram disabled for {svc} due to GDI fallback");
                 return vec![];
             }
         } else if !fallbacks.is_empty() {
-            log::info!("fallback gdi displays not empty: {fallbacks:?}");
+            log::trace!("fallback gdi displays not empty: {fallbacks:?}");
             return vec![];
         }
         let not_use = ENOCDE_NOT_USE.lock().unwrap().clone();
         if let Some(svc) = video_service_name {
             if not_use.get(svc).copied().unwrap_or(false) {
-                log::info!("vram disabled for {svc} by not_use flag");
+                log::trace!("vram disabled for {svc} by not_use flag");
                 return vec![];
             }
         } else if not_use.values().any(|not_use| *not_use) {
-            log::info!("currently not use vram encoders: {not_use:?}");
+            log::trace!("currently not use vram encoders: {not_use:?}");
             return vec![];
         }
         let data_format = match format {
@@ -334,7 +333,7 @@ impl VRamEncoder {
             {
                 v
             } else {
-                log::info!("not all adapters support {data_format:?}, luids = {luids:?}");
+                log::trace!("not all adapters support {data_format:?}, luids = {luids:?}");
                 vec![]
             }
         }

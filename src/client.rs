@@ -5829,6 +5829,80 @@ mod auto_login_tests {
         assert!(hidden.is_empty());
         assert_eq!(visible, "saved");
     }
+
+    #[test]
+    fn fps_calculate_high_refresh_microsecond_accuracy_and_window() {
+        let mut count = 0usize;
+        let mut skip_beginning = 0usize;
+        let mut duration = Duration::ZERO;
+        let fps = Arc::new(RwLock::new(None));
+
+        // 500 FPS => 2,000 us per frame; first 3 frames are skipped.
+        for _ in 0..3 {
+            fps_calculate(
+                &mut skip_beginning,
+                &fps,
+                false,
+                Duration::from_micros(2_000),
+                &mut count,
+                &mut duration,
+            );
+        }
+        assert_eq!(count, 0);
+        assert_eq!(*fps.read().unwrap(), None);
+
+        // Next 30 frames (60 ms total) keep accumulating (< 250 ms and < 120 frames).
+        for _ in 0..30 {
+            fps_calculate(
+                &mut skip_beginning,
+                &fps,
+                false,
+                Duration::from_micros(2_000),
+                &mut count,
+                &mut duration,
+            );
+        }
+        assert_eq!(count, 30);
+        assert_eq!(*fps.read().unwrap(), Some(500));
+
+        // Reaching 120 frames resets the sliding window cleanly without overflow.
+        for _ in 0..90 {
+            fps_calculate(
+                &mut skip_beginning,
+                &fps,
+                false,
+                Duration::from_micros(2_000),
+                &mut count,
+                &mut duration,
+            );
+        }
+        assert_eq!(count, 0);
+        assert_eq!(duration, Duration::ZERO);
+        assert_eq!(*fps.read().unwrap(), Some(500));
+    }
+
+    #[test]
+    fn fps_calculate_low_refresh_resets_at_30_frames_over_250ms() {
+        let mut count = 0usize;
+        let mut skip_beginning = 3usize;
+        let mut duration = Duration::ZERO;
+        let fps = Arc::new(RwLock::new(None));
+
+        // 60 FPS => 16,666 us per frame; 30 frames = ~500 ms >= 250 ms => resets at 30.
+        for _ in 0..30 {
+            fps_calculate(
+                &mut skip_beginning,
+                &fps,
+                false,
+                Duration::from_micros(16_666),
+                &mut count,
+                &mut duration,
+            );
+        }
+        assert_eq!(count, 0);
+        assert_eq!(duration, Duration::ZERO);
+        assert_eq!(*fps.read().unwrap(), Some(60));
+    }
 }
 
 #[cfg(test)]
