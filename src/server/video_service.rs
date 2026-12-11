@@ -121,7 +121,7 @@ mod win_pacer {
         ffi::c_void,
         ptr,
         sync::OnceLock,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use winapi::{
         shared::{
@@ -227,6 +227,7 @@ mod win_pacer {
     pub struct FramePacer {
         timer: HANDLE,
         period_active: bool,
+        next_deadline: Option<Instant>,
     }
 
     impl FramePacer {
@@ -256,6 +257,7 @@ mod win_pacer {
             Self {
                 timer,
                 period_active,
+                next_deadline: None,
             }
         }
 
@@ -286,6 +288,14 @@ mod win_pacer {
             }
             std::thread::sleep(dur);
         }
+
+        pub fn pace(&mut self, frame_start: Instant, spf: Duration) {
+            let sleep_dur =
+                super::compute_paced_sleep(&mut self.next_deadline, frame_start, Instant::now(), spf);
+            if !sleep_dur.is_zero() {
+                self.sleep(sleep_dur);
+            }
+        }
     }
 
     impl Drop for FramePacer {
@@ -308,18 +318,61 @@ mod win_pacer {
 
 #[cfg(not(windows))]
 mod win_pacer {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    pub struct FramePacer;
+    pub struct FramePacer {
+        next_deadline: Option<Instant>,
+    }
 
     impl FramePacer {
         pub fn new() -> Self {
-            Self
+            Self {
+                next_deadline: None,
+            }
         }
 
-        pub fn sleep(&self, dur: Duration) {
-            std::thread::sleep(dur);
+        pub fn pace(&mut self, frame_start: Instant, spf: Duration) {
+            let sleep_dur =
+                super::compute_paced_sleep(&mut self.next_deadline, frame_start, Instant::now(), spf);
+            if !sleep_dur.is_zero() {
+                std::thread::sleep(sleep_dur);
+            }
         }
+    }
+}
+
+/// Drift-compensated monotonic frame deadline calculator.
+/// Advances a single monotonic deadline by `spf` per frame so sub-ms OS wakeup
+/// overshoot is absorbed by the next wait instead of accumulating into a lower
+/// effective FPS, while immediately re-anchoring on stalls or target-FPS drops
+/// so weak networks never receive catch-up bursts.
+fn compute_paced_sleep(
+    next_deadline: &mut Option<Instant>,
+    frame_start: Instant,
+    now: Instant,
+    spf: Duration,
+) -> Duration {
+    if spf.is_zero() {
+        *next_deadline = None;
+        return Duration::ZERO;
+    }
+    let Some(max_deadline) = frame_start.checked_add(spf) else {
+        *next_deadline = None;
+        return Duration::ZERO;
+    };
+    let candidate = next_deadline
+        .and_then(|prev| prev.checked_add(spf))
+        .unwrap_or(max_deadline);
+    // Clamp to `frame_start + spf` so a stale future deadline (e.g., spurious early wake
+    // or a skipped pace cycle) never sleeps past one current `spf`, and re-anchor to `now`
+    // once the deadline has passed so stalls never accumulate catch-up burst debt.
+    let deadline = candidate.min(max_deadline);
+    if let Some(remaining) = deadline.checked_duration_since(now) {
+        *next_deadline = Some(deadline);
+        remaining
+    } else {
+        *next_deadline = Some(now);
+        Duration::ZERO
     }
 }
 
@@ -972,7 +1025,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
-    let frame_pacer = win_pacer::FramePacer::new();
+    let mut frame_pacer = win_pacer::FramePacer::new();
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -991,6 +1044,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
     let mut first_frame = true;
+    // Track last encoded PTS so sub-ms high-FPS bursts (>240Hz) keep strictly monotonic 1ms PTS.
+    let mut last_pts_ms: Option<i64> = None;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
     let capture_width = c.width;
@@ -1102,7 +1157,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         frame_controller.reset();
 
         let time = now - start;
-        let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        let raw_ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        let ms = match last_pts_ms {
+            Some(prev) if raw_ms <= prev => prev.saturating_add(1),
+            _ => raw_ms,
+        };
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -1156,6 +1215,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
+                    last_pts_ms = Some(ms);
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -1231,6 +1291,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
+                        last_pts_ms = Some(ms);
                         let send_conn_ids = handle_one_frame(
                             display_idx,
                             &sp,
@@ -1259,6 +1320,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                     &mut encoder,
                     &mut frame_controller,
                 )?;
+                if !frame_controller.send_conn_ids.is_empty() {
+                    last_pts_ms = Some(ms);
+                }
             }
             Err(err) => {
                 // Check legitimate display/resolution changes first so they do not
@@ -1322,9 +1386,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            frame_pacer.sleep(spf - elapsed);
-        }
+        frame_pacer.pace(now, spf);
     }
 
     Ok(())
@@ -1893,7 +1955,8 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{compute_paced_sleep, refresh_allowed};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1906,5 +1969,88 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn monotonic_pacer_absorbs_timer_overshoot_without_burst_debt() {
+        let spf = Duration::from_nanos(8_333_333); // 120 FPS
+        let work = Duration::from_micros(5_200);
+        let overshoot = Duration::from_micros(450);
+
+        let origin = Instant::now();
+        let mut clock = origin;
+        let mut next_deadline = None;
+        let frames = 120u32;
+        for _ in 0..frames {
+            let frame_start = clock;
+            clock += work;
+            let sleep = compute_paced_sleep(&mut next_deadline, frame_start, clock, spf);
+            assert!(sleep > Duration::ZERO && sleep <= spf);
+            clock += sleep + overshoot;
+        }
+        // Without drift compensation 120 frames with +450us overshoot would take ~1054ms (113.8 FPS);
+        // with monotonic deadline compensation total time stays within one overshoot of 1000ms.
+        let total = clock.duration_since(origin);
+        assert!(
+            total <= Duration::from_millis(1002),
+            "expected ~1000ms for 120 frames, got {:?}",
+            total
+        );
+        assert!(
+            total >= Duration::from_millis(998),
+            "expected >=998ms for 120 frames, got {:?}",
+            total
+        );
+
+        // Stall / weak-network overrun: re-anchor to `now` so the next frame does NOT burst.
+        let stall_start = clock;
+        clock += Duration::from_millis(50);
+        let sleep_after_stall = compute_paced_sleep(&mut next_deadline, stall_start, clock, spf);
+        assert_eq!(sleep_after_stall, Duration::ZERO);
+
+        let next_start = clock;
+        clock += Duration::from_millis(2);
+        let sleep_recovered = compute_paced_sleep(&mut next_deadline, next_start, clock, spf);
+        assert_eq!(sleep_recovered, spf - Duration::from_millis(2));
+    }
+
+    #[test]
+    fn monotonic_pacer_respects_dynamic_fps_changes_immediately() {
+        let origin = Instant::now();
+        let mut next_deadline = None;
+
+        // Start at 120 FPS
+        let spf_120 = Duration::from_micros(8_333);
+        let s1 = compute_paced_sleep(
+            &mut next_deadline,
+            origin,
+            origin + Duration::from_micros(3_000),
+            spf_120,
+        );
+        assert_eq!(s1, Duration::from_micros(5_333));
+
+        // Drop to 30 FPS (QoS congestion): sleep stretches cleanly to 33.333ms cadence
+        let spf_30 = Duration::from_micros(33_333);
+        let t2 = origin + spf_120 + Duration::from_micros(300);
+        let s2 = compute_paced_sleep(&mut next_deadline, t2, t2 + Duration::from_micros(3_000), spf_30);
+        assert_eq!(s2, spf_30 - Duration::from_micros(3_300));
+
+        // Raise back to 144 FPS: clamps to `frame_start + spf_144`, never sleeping stale 30 FPS interval
+        let spf_144 = Duration::from_micros(6_944);
+        let t3 = origin + spf_120 + spf_30 + Duration::from_micros(200);
+        let s3 = compute_paced_sleep(&mut next_deadline, t3, t3 + Duration::from_micros(2_000), spf_144);
+        assert_eq!(s3, spf_144 - Duration::from_micros(2_200));
+
+        // Verify clamp when prev_deadline is somehow ahead of frame_start (e.g., spurious early wake):
+        // candidate = prev + spf_144 > frame_start + spf_144, so clamp caps sleep at <= spf_144 - work.
+        let mut ahead = Some(t3 + Duration::from_millis(20));
+        let s4 = compute_paced_sleep(&mut ahead, t3, t3 + Duration::from_micros(2_000), spf_144);
+        assert_eq!(s4, spf_144 - Duration::from_micros(2_000));
+
+        // Zero / overflowing `spf` must never panic and must reset deadline state cleanly.
+        assert_eq!(compute_paced_sleep(&mut ahead, t3, t3, Duration::ZERO), Duration::ZERO);
+        assert_eq!(ahead, None);
+        assert_eq!(compute_paced_sleep(&mut ahead, t3, t3, Duration::MAX), Duration::ZERO);
+        assert_eq!(ahead, None);
     }
 }

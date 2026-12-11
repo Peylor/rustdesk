@@ -12,18 +12,21 @@ customImageQualityWidget(
     required Function(double)? setQuality,
     required Function(double)? setFps,
     required bool showFps,
-    required bool showMoreQuality}) {
+    required bool showMoreQuality,
+    bool showMoreFps = false}) {
   if (initQuality < kMinQuality ||
       initQuality > (showMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
     initQuality = kDefaultQuality;
   }
-  if (initFps < kMinFps || initFps > kMaxFps) {
+  if (initFps < kMinFps ||
+      initFps > (showMoreFps ? kMaxMoreFps : kMaxFps)) {
     initFps = kDefaultFps;
   }
   final qualityValue = initQuality.obs;
   final fpsValue = initFps.obs;
 
   final RxBool moreQualityChecked = RxBool(qualityValue.value > kMaxQuality);
+  final RxBool moreFpsChecked = RxBool(fpsValue.value > kMaxFps);
   final debouncerQuality = Debouncer<double>(
     Duration(milliseconds: 1000),
     onChanged: setQuality,
@@ -42,6 +45,15 @@ customImageQualityWidget(
       qualityValue.value = 100;
     }
     debouncerQuality.value = qualityValue.value;
+  }
+
+  onMoreFpsChanged(bool? value) {
+    if (value == null) return;
+    if (!value && fpsValue.value > kMaxFps) {
+      fpsValue.value = kMaxFps;
+    }
+    moreFpsChecked.value = value;
+    debouncerFps.value = fpsValue.value;
   }
 
   return Column(
@@ -119,13 +131,18 @@ customImageQualityWidget(
                   child: Slider(
                     value: fpsValue.value,
                     min: kMinFps,
-                    max: kMaxFps,
-                    divisions: ((kMaxFps - kMinFps) / 5).round(),
+                    max: moreFpsChecked.value ? kMaxMoreFps : kMaxFps,
+                    divisions: moreFpsChecked.value
+                        ? null
+                        : ((kMaxFps - kMinFps) / 5).round(),
                     onChanged: setFps == null
                         ? null
                         : (double value) async {
-                            fpsValue.value = value;
-                            debouncerFps.value = value;
+                            final next = moreFpsChecked.value
+                                ? value.roundToDouble()
+                                : value;
+                            fpsValue.value = next;
+                            debouncerFps.value = next;
                           },
                   ),
                 ),
@@ -136,11 +153,44 @@ customImageQualityWidget(
                       style: const TextStyle(fontSize: 15),
                     )),
                 Expanded(
-                    flex: 2,
+                    flex: isMobile ? 2 : 1,
                     child: Text(
                       translate('FPS'),
                       style: const TextStyle(fontSize: 15),
-                    ))
+                    )),
+                if (showMoreFps && !isMobile)
+                  Expanded(
+                      flex: 1,
+                      child: Row(
+                        children: [
+                          Checkbox(
+                            value: moreFpsChecked.value,
+                            onChanged: setFps == null ? null : onMoreFpsChanged,
+                          ),
+                          Expanded(
+                            child: Text(translate('More')),
+                          )
+                        ],
+                      ))
+                else if (showMoreQuality && !isMobile)
+                  const Expanded(flex: 1, child: SizedBox.shrink())
+              ],
+            )),
+      if (showFps && showMoreFps && isMobile)
+        Obx(() => Row(
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Checkbox(
+                      value: moreFpsChecked.value,
+                      onChanged: setFps == null ? null : onMoreFpsChanged,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Text(translate('More')),
+                )
               ],
             )),
     ],
@@ -172,10 +222,12 @@ customImageQualitySetting() {
       setFps: isFpsFixed
           ? null
           : (v) {
-              bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());
+              bind.mainSetUserDefaultOption(
+                  key: fpsKey, value: v.round().toString());
             },
       showFps: true,
-      showMoreQuality: true);
+      showMoreQuality: true,
+      showMoreFps: false);
 }
 
 List<Widget> ServerConfigImportExportWidgets(

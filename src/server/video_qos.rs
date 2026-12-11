@@ -296,6 +296,7 @@ pub struct VideoQoS {
     bitrate_store: u32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
+    direct_pacing_override: Option<bool>,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
     test_now: Option<Instant>,
@@ -311,11 +312,23 @@ impl Default for VideoQoS {
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
+            // Default to false in tests so host `RUSTDESK_FPS_PACER_MODE` never pollutes
+            // upstream adaptive QoS tests; production samples the env var on first connect.
+            direct_pacing_override: if cfg!(test) { Some(false) } else { None },
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
             test_now: None,
         }
     }
+}
+
+fn parse_direct_pacing_mode(val: Option<&str>) -> bool {
+    val.map(|v| v.trim().eq_ignore_ascii_case("direct"))
+        .unwrap_or(false)
+}
+
+fn direct_pacing_env_enabled() -> bool {
+    parse_direct_pacing_mode(std::env::var("RUSTDESK_FPS_PACER_MODE").ok().as_deref())
 }
 
 // Clock; tests drive a virtual clock so timing is deterministic.
@@ -398,6 +411,11 @@ impl VideoQoS {
     pub fn in_vbr_state(&self) -> bool {
         self.abr_config && self.displays.iter().all(|e| e.1.support_changing_quality)
     }
+
+    fn is_direct_pacing_enabled(&self) -> bool {
+        self.direct_pacing_override
+            .unwrap_or_else(direct_pacing_env_enabled)
+    }
 }
 
 // User session management
@@ -410,6 +428,12 @@ impl VideoQoS {
         };
         self.users.insert(id, user);
         self.abr_config = Config::get_option("enable-abr") != "N";
+        if self.direct_pacing_override.is_none() {
+            self.direct_pacing_override = Some(direct_pacing_env_enabled());
+        }
+        if self.is_direct_pacing_enabled() {
+            self.adjust_fps();
+        }
     }
 
     // Clean up user session
@@ -460,8 +484,15 @@ impl VideoQoS {
         if fps < MIN_FPS || fps > MAX_FPS {
             return;
         }
+        let mut changed = false;
         if let Some(user) = self.users.get_mut(&id) {
-            user.auto_adjust_fps = Some(fps);
+            if user.auto_adjust_fps != Some(fps) {
+                user.auto_adjust_fps = Some(fps);
+                changed = true;
+            }
+        }
+        if changed && self.is_direct_pacing_enabled() {
+            self.adjust_fps();
         }
     }
 
@@ -850,6 +881,13 @@ impl VideoQoS {
     // Adjust fps based on network delay and user response time
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
+        if self.is_direct_pacing_enabled() {
+            // Optional LAN/high-refresh strict limiter mode (`RUSTDESK_FPS_PACER_MODE=direct`):
+            // honor the viewer's configured custom_fps ceiling directly without slow-start ramp
+            // or network-delay throttling. Default mode keeps upstream adaptive QoS unchanged.
+            self.fps = highest_fps.clamp(MIN_FPS, MAX_FPS);
+            return;
+        }
         // Get minimum fps from all users
         let mut fps = self
             .users
@@ -1009,9 +1047,15 @@ mod tests {
         // Raising custom FPS jumps immediately to the requested target without waiting for slow growth.
         qos.user_custom_fps(1, 120);
         assert_eq!(qos.fps(), 120);
-        // Raising further to 144 applies immediately.
+        // Raising further to 144 / 300 / 360 / 500 applies immediately.
         qos.user_custom_fps(1, 144);
         assert_eq!(qos.fps(), 144);
+        qos.user_custom_fps(1, 300);
+        assert_eq!(qos.fps(), 300);
+        qos.user_custom_fps(1, 360);
+        assert_eq!(qos.fps(), 360);
+        qos.user_custom_fps(1, 500);
+        assert_eq!(qos.fps(), 500);
         // Lowering custom FPS clamps immediately.
         qos.user_custom_fps(1, 60);
         assert_eq!(qos.fps(), 60);
@@ -1036,6 +1080,36 @@ mod tests {
         assert!(lowered < FPS);
         congested.user_custom_fps(1, 120);
         assert_eq!(congested.fps(), lowered);
+    }
+
+    #[test]
+    fn direct_pacing_mode_runs_full_custom_fps_from_connect_up_to_500() {
+        assert!(!parse_direct_pacing_mode(None));
+        assert!(!parse_direct_pacing_mode(Some("")));
+        assert!(!parse_direct_pacing_mode(Some("adaptive")));
+        assert!(parse_direct_pacing_mode(Some("direct")));
+        assert!(parse_direct_pacing_mode(Some("  DIRECT  ")));
+
+        let mut qos = VideoQoS::default();
+        qos.direct_pacing_override = Some(true);
+        qos.on_connection_open(1);
+        assert_eq!(qos.fps(), FPS);
+        qos.user_custom_fps(1, 144);
+        assert_eq!(qos.fps(), 144);
+        qos.user_custom_fps(1, 300);
+        assert_eq!(qos.fps(), 300);
+        qos.user_custom_fps(1, 360);
+        assert_eq!(qos.fps(), 360);
+        qos.user_custom_fps(1, 500);
+        assert_eq!(qos.fps(), 500);
+        // Even with delayed replies, strict limiter mode holds the configured ceiling.
+        qos.user_network_delay(1, 400);
+        assert_eq!(qos.fps(), 500);
+        // Client decoder auto-adjust cap is still respected immediately in direct mode.
+        qos.user_auto_adjust_fps(1, 240);
+        assert_eq!(qos.fps(), 240);
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.fps(), 120);
     }
 
     mod adaptation;

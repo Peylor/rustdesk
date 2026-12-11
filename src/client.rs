@@ -4197,9 +4197,10 @@ fn fps_calculate(
     }
     *duration += elapsed;
     *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+    let us = duration.as_micros();
+    if *count % 10 == 0 && us > 0 {
+        let calculated = ((*count as u128) * 1_000_000 / us) as usize;
+        *fps.write().unwrap() = Some(calculated.max(1));
     }
     // Clear to get real-time fps
     if *count >= 30 {

@@ -1897,7 +1897,8 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   initFps = fpsOption == null
       ? kDefaultFps
       : double.tryParse(fpsOption) ?? kDefaultFps;
-  if (initFps < kMinFps || initFps > kMaxFps) {
+  if (initFps < kMinFps ||
+      initFps > (!hideMoreQuality ? kMaxMoreFps : kMaxFps)) {
     initFps = kDefaultFps;
   }
 
@@ -1907,7 +1908,8 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
       setQuality: (v) => setCustomValues(quality: v),
       setFps: (v) => setCustomValues(fps: v),
       showFps: !hideFps,
-      showMoreQuality: !hideMoreQuality);
+      showMoreQuality: !hideMoreQuality,
+      showMoreFps: !hideMoreQuality);
   msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [btnClose]);
 }
 

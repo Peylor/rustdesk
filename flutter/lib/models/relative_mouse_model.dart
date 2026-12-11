@@ -165,10 +165,11 @@ class RelativeMouseModel {
   int _enableRequestId = 0;
 
   // Throttle buffer for batching mouse move messages (reduces network flooding).
+  // 4ms (~250Hz) matches high-refresh-rate remote gaming without flooding USB 1000Hz polling.
   int _pendingDeltaX = 0;
   int _pendingDeltaY = 0;
   Timer? _throttleTimer;
-  static const Duration _throttleInterval = Duration(milliseconds: 16);
+  static const Duration _throttleInterval = Duration(milliseconds: 4);
 
   // Size of the remote image widget (for center calculation)
   Size? _imageWidgetSize;

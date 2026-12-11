@@ -63,7 +63,7 @@ impl VRamEncoder {
             config.quality,
         );
         let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
-        let initial_fps = fps.clamp(30, 240) as i32;
+        let initial_fps = fps.clamp(30, 500) as i32;
         let ctx = EncodeContext {
             f: config.feature.clone(),
             d: DynamicContext {
@@ -184,7 +184,7 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn set_framerate(&mut self, fps: u32) -> ResultType<()> {
-        let target = fps.clamp(1, 240) as i32;
+        let target = fps.clamp(1, 500) as i32;
         if target != self.ctx.d.framerate {
             if self.encoder.set_framerate(target).is_ok() {
                 self.ctx.d.framerate = target;

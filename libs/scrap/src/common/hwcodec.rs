@@ -109,7 +109,7 @@ impl HwRamEncoder {
             pixfmt: DEFAULT_PIXFMT,
             align: HW_STRIDE_ALIGN as _,
             kbs: bitrate as i32,
-            fps: fps.clamp(DEFAULT_FPS as u32, 240) as i32,
+            fps: fps.clamp(DEFAULT_FPS as u32, 500) as i32,
             gop,
             quality: DEFAULT_HW_QUALITY,
             rc,
