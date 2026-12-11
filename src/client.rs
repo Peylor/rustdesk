@@ -4202,8 +4202,9 @@ fn fps_calculate(
         let calculated = ((*count as u128) * 1_000_000 / us) as usize;
         *fps.write().unwrap() = Some(calculated.max(1));
     }
-    // Clear to get real-time fps
-    if *count >= 30 {
+    // Clear to get real-time fps; at high refresh rates keep at least ~250ms (up to 120 frames)
+    // so isolated 1-2 frame GPU hiccups do not skew `decode_fps` into sticky throttling.
+    if (*count >= 30 && *duration >= Duration::from_millis(250)) || *count >= 120 {
         *count = 0;
         *duration = Duration::ZERO;
     }

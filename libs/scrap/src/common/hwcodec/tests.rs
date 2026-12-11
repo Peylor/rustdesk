@@ -187,4 +187,40 @@ fn stale_vram_luid_matcher_and_per_service_isolation() {
     assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor1_test")).is_none());
     assert!(VRamEncoder::try_get_for_service(&dev, CodecFormat::H265, Some("monitor0_test")).is_some());
     VRamEncoder::set_not_use("monitor1_test".to_owned(), false);
+
+    // Cold-boot race guard: an in-flight probe (CHECK_IN_PROGRESS=true) must NOT consume
+    // REPROBED_MISSING_LUIDS so a later retry remains possible if the boot probe timed out.
+    {
+        use std::sync::atomic::Ordering;
+        struct ProbeFlagGuard {
+            prev_in_prog: bool,
+            prev_spawned: bool,
+        }
+        impl Drop for ProbeFlagGuard {
+            fn drop(&mut self) {
+                super::CHECK_SPAWNED_ONCE.store(self.prev_spawned, Ordering::Release);
+                super::CHECK_IN_PROGRESS.store(self.prev_in_prog, Ordering::Release);
+            }
+        }
+        // Set CHECK_IN_PROGRESS first and restore it last so concurrent callers never observe
+        // CHECK_SPAWNED_ONCE=true && CHECK_IN_PROGRESS=false.
+        let prev_in_prog = super::CHECK_IN_PROGRESS.swap(true, Ordering::AcqRel);
+        let prev_spawned = super::CHECK_SPAWNED_ONCE.swap(true, Ordering::AcqRel);
+        let _flag_guard = ProbeFlagGuard {
+            prev_in_prog,
+            prev_spawned,
+        };
+        super::REPROBED_MISSING_LUIDS.lock().unwrap().remove(&99999);
+        super::trigger_stale_luid_reprobe(99999, &[68395]);
+        assert!(
+            !super::REPROBED_MISSING_LUIDS.lock().unwrap().contains(&99999),
+            "in-flight probe must not burn the one-shot reprobe slot"
+        );
+    }
+
+    // Malformed / truncated JSON payload must not clobber existing live config.
+    let before_len = HwCodecConfig::get().vram_encode.len();
+    HwCodecConfig::set("not-valid-json{".to_owned());
+    assert_eq!(HwCodecConfig::get().vram_encode.len(), before_len);
+    assert!(!HwCodecConfig::already_set());
 }

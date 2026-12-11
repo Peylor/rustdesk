@@ -238,11 +238,38 @@ impl VRamEncoder {
             Some(v[0].clone())
         } else {
             #[cfg(windows)]
-            if device.luid != 0 && !all.is_empty() {
-                let cached_luids: Vec<i64> = all.iter().map(|e| e.luid).collect();
-                crate::hwcodec::trigger_stale_luid_reprobe(device.luid, &cached_luids);
+            if device.luid != 0
+                && matches!(format, CodecFormat::H264 | CodecFormat::H265)
+                && !Self::is_disabled_for_service(video_service_name)
+            {
+                let raw_vram = crate::hwcodec::HwCodecConfig::get().vram_encode;
+                if !raw_vram
+                    .iter()
+                    .any(|e| e.driver == Driver::FFMPEG && e.luid == device.luid)
+                {
+                    let cached_luids: Vec<i64> = raw_vram.iter().map(|e| e.luid).collect();
+                    crate::hwcodec::trigger_stale_luid_reprobe(device.luid, &cached_luids);
+                }
             }
             None
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_disabled_for_service(video_service_name: Option<&str>) -> bool {
+        let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap();
+        let fallback_blocked = match video_service_name {
+            Some(svc) => fallbacks.contains(svc),
+            None => !fallbacks.is_empty(),
+        };
+        if fallback_blocked {
+            return true;
+        }
+        drop(fallbacks);
+        let not_use = ENOCDE_NOT_USE.lock().unwrap();
+        match video_service_name {
+            Some(svc) => not_use.get(svc).copied().unwrap_or(false),
+            None => not_use.values().any(|v| *v),
         }
     }
 

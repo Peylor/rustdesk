@@ -1825,6 +1825,29 @@ pub fn make_display_changed_msg(
     Some(msg_out)
 }
 
+#[inline]
+fn should_reopen_hw_encoder_for_fps(prev_fps: u32, next_fps: u32) -> bool {
+    if prev_fps == next_fps || prev_fps == 0 || next_fps == 0 {
+        return false;
+    }
+    // Crossing the 90 FPS boundary switches low-latency presets in hwcodec (`p1+ull` / AMF `speed`).
+    if (prev_fps < 90) != (next_fps < 90) {
+        return true;
+    }
+    // FFmpeg NVENC & AMF ignore post-open `c_->framerate` mutations under CBR, so re-open
+    // when effective encoder target FPS (`30..=500`, matching VRamEncoder/HwRamEncoder init clamp)
+    // shifts by >= 2.0x (e.g. 120 -> 240/300/500, 144 -> 300/500, or 500 -> 120), without
+    // rebuilding during <=30 FPS congestion drops or minor ripples.
+    let prev_eff = prev_fps.clamp(30, 500);
+    let next_eff = next_fps.clamp(30, 500);
+    let (lo, hi) = if prev_eff < next_eff {
+        (prev_eff, next_eff)
+    } else {
+        (next_eff, prev_eff)
+    };
+    hi >= lo.saturating_mul(2)
+}
+
 fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
@@ -1842,12 +1865,10 @@ fn check_qos(
         let prev_target_fps = *target_fps;
         *target_fps = next_target_fps;
         allow_err!(encoder.set_framerate(next_target_fps));
-        // If viewer raised target FPS into high-FPS territory (>= 90) after the hardware
-        // encoder was initialized at a lower rate (e.g. default 30/60), re-open the
-        // hardware encoder cleanly once so VBV/low-latency presets match the high target FPS.
-        if encoder.is_hardware() && prev_target_fps < 90 && next_target_fps >= 90 {
+        if encoder.is_hardware() && should_reopen_hw_encoder_for_fps(prev_target_fps, next_target_fps)
+        {
             log::info!(
-                "switch encoder to match high target_fps ({prev_target_fps} -> {next_target_fps})"
+                "switch encoder to match target_fps ({prev_target_fps} -> {next_target_fps})"
             );
             drop(video_qos);
             bail!("SWITCH");
@@ -1955,8 +1976,29 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_paced_sleep, refresh_allowed};
+    use super::{compute_paced_sleep, refresh_allowed, should_reopen_hw_encoder_for_fps};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn hw_encoder_reopens_on_preset_boundary_or_large_fps_shift() {
+        assert!(should_reopen_hw_encoder_for_fps(60, 120));
+        assert!(should_reopen_hw_encoder_for_fps(144, 60));
+        assert!(should_reopen_hw_encoder_for_fps(120, 240));
+        assert!(should_reopen_hw_encoder_for_fps(120, 300));
+        assert!(should_reopen_hw_encoder_for_fps(120, 500));
+        assert!(should_reopen_hw_encoder_for_fps(500, 120));
+        assert!(should_reopen_hw_encoder_for_fps(144, 300));
+        assert!(should_reopen_hw_encoder_for_fps(240, 500));
+        // Minor adjustments / ripples and <=30 FPS congestion drops must NOT rebuild the encoder.
+        assert!(!should_reopen_hw_encoder_for_fps(30, 15));
+        assert!(!should_reopen_hw_encoder_for_fps(12, 24));
+        assert!(!should_reopen_hw_encoder_for_fps(120, 144));
+        assert!(!should_reopen_hw_encoder_for_fps(144, 120));
+        assert!(!should_reopen_hw_encoder_for_fps(160, 240));
+        assert!(!should_reopen_hw_encoder_for_fps(240, 300));
+        assert!(!should_reopen_hw_encoder_for_fps(60, 60));
+        assert!(!should_reopen_hw_encoder_for_fps(0, 120));
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

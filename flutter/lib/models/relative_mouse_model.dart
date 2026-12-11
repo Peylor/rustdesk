@@ -168,6 +168,7 @@ class RelativeMouseModel {
   // 4ms (~250Hz) matches high-refresh-rate remote gaming without flooding USB 1000Hz polling.
   int _pendingDeltaX = 0;
   int _pendingDeltaY = 0;
+  bool _flushInProgress = false;
   Timer? _throttleTimer;
   static const Duration _throttleInterval = Duration(milliseconds: 4);
 
@@ -510,6 +511,8 @@ class RelativeMouseModel {
 
   // Flag to skip the first mouse move event after recenter (it's the recenter itself).
   bool _skipNextMouseMove = false;
+  DateTime? _skipNextMouseMoveSetAt;
+  static const Duration _skipNextMouseMoveTimeout = Duration(milliseconds: 250);
 
   /// Handle relative mouse movement based on current local pointer position.
   /// Returns true if the event was handled in relative mode, false otherwise.
@@ -527,6 +530,7 @@ class RelativeMouseModel {
     // Skip the mouse move event triggered by recenter operation itself.
     if (_skipNextMouseMove) {
       _skipNextMouseMove = false;
+      _skipNextMouseMoveSetAt = null;
       _lastPointerLocalPos = localPosition;
       return true;
     }
@@ -582,31 +586,44 @@ class RelativeMouseModel {
     _pendingDeltaX += delta.x;
     _pendingDeltaY += delta.y;
 
-    // Start or refresh the throttle timer.
-    if (_throttleTimer == null || !_throttleTimer!.isActive) {
+    // Start or refresh the throttle timer (skip while an async flush is already in flight;
+    // the active flush will reschedule immediately if more deltas arrived).
+    if (!_flushInProgress &&
+        (_throttleTimer == null || !_throttleTimer!.isActive)) {
       _throttleTimer = Timer(_throttleInterval, () => _flushPendingDelta());
     }
   }
 
   Future<void> _flushPendingDelta() async {
-    if (!isDesktop) return;
+    if (!isDesktop || _flushInProgress) return;
     if (_pendingDeltaX == 0 && _pendingDeltaY == 0) return;
 
-    final x = _pendingDeltaX;
-    final y = _pendingDeltaY;
-    _pendingDeltaX = 0;
-    _pendingDeltaY = 0;
+    _flushInProgress = true;
+    final reqId = _enableRequestId;
+    try {
+      final x = _pendingDeltaX;
+      final y = _pendingDeltaY;
+      _pendingDeltaX = 0;
+      _pendingDeltaY = 0;
 
-    final ok = await _sendMouseMessageToSession({
-      'type': 'move_relative',
-      'x': '$x',
-      'y': '$y',
-    });
-    if (!ok) return;
+      final ok = await _sendMouseMessageToSession({
+        'type': 'move_relative',
+        'x': '$x',
+        'y': '$y',
+      });
+      if (!ok || !enabled.value || reqId != _enableRequestId) return;
 
-    // Only recenter when mouse is near the edge of the image widget.
-    // This allows smooth mouse movement without constant recentering.
-    _recenterIfNearEdge();
+      // Only recenter when mouse is near the edge of the image widget.
+      // This allows smooth mouse movement without constant recentering.
+      _recenterIfNearEdge();
+    } finally {
+      _flushInProgress = false;
+      if (enabled.value &&
+          (_pendingDeltaX != 0 || _pendingDeltaY != 0) &&
+          (_throttleTimer == null || !_throttleTimer!.isActive)) {
+        _throttleTimer = Timer(_throttleInterval, () => _flushPendingDelta());
+      }
+    }
   }
 
   // Edge threshold parameters for recenter detection.
@@ -643,6 +660,20 @@ class RelativeMouseModel {
 
   /// Recenter the cursor only if it's near the edge of the image widget.
   void _recenterIfNearEdge() {
+    // Do not issue a second cursor warp before the OS synthetic move event
+    // for the previous warp has arrived and updated `_lastPointerLocalPos`
+    // (bounded by `_skipNextMouseMoveTimeout` in case the OS swallowed the warp event).
+    if (_skipNextMouseMove) {
+      final setAt = _skipNextMouseMoveSetAt;
+      if (setAt != null) {
+        final diff = DateTime.now().difference(setAt);
+        if (!diff.isNegative && diff < _skipNextMouseMoveTimeout) {
+          return;
+        }
+      }
+      _skipNextMouseMove = false;
+      _skipNextMouseMoveSetAt = null;
+    }
     final lastPos = _lastPointerLocalPos;
     final size = _imageWidgetSize;
     if (lastPos == null || size == null) return;
@@ -746,6 +777,7 @@ class RelativeMouseModel {
         if (ok) {
           // Skip the next mouse move event - it's triggered by the recenter itself.
           _skipNextMouseMove = true;
+          _skipNextMouseMoveSetAt = DateTime.now();
           return;
         }
 
@@ -1009,6 +1041,7 @@ class RelativeMouseModel {
     _pointerRegionTopLeftGlobal = null;
     _lastPointerLocalPos = null;
     _skipNextMouseMove = false;
+    _skipNextMouseMoveSetAt = null;
     setPointerInsideImage(false);
     _cursorClipApplied = false;
     _exitShortcutKeyDown = false;

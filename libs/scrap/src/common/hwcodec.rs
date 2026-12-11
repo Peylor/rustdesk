@@ -560,7 +560,13 @@ struct HwCodecConfig2 {
 impl HwCodecConfig {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set(config: String) {
-        let config: HwCodecConfig = serde_json::from_str(&config).unwrap_or_default();
+        let config: HwCodecConfig = match serde_json::from_str(&config) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("ignoring malformed hwcodec config payload ({e}); preserving cached config");
+                return;
+            }
+        };
         log::info!("set hwcodec config");
         log::debug!("{config:?}");
         #[cfg(any(windows, target_os = "macos"))]
@@ -792,7 +798,7 @@ pub fn check_available_hwcodec() -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn spawn_check_process_inner() {
+fn spawn_check_process_inner(on_before_spawn: impl FnOnce()) -> bool {
     use hbb_common::allow_err;
     use std::sync::atomic::Ordering;
 
@@ -800,8 +806,10 @@ fn spawn_check_process_inner() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return;
+        return false;
     }
+
+    on_before_spawn();
 
     struct InProgressReset;
     impl Drop for InProgressReset {
@@ -846,6 +854,7 @@ fn spawn_check_process_inner() {
             }
         };
     });
+    true
 }
 
 #[cfg(all(windows, feature = "vram"))]
@@ -860,28 +869,33 @@ pub(crate) fn trigger_stale_luid_reprobe(missing_luid: i64, cached_luids: &[i64]
     if !CHECK_SPAWNED_ONCE.load(Ordering::Acquire) {
         return;
     }
-    let should_probe = {
-        let mut probed = match REPROBED_MISSING_LUIDS.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if probed.contains(&missing_luid) {
-            false
-        } else {
-            if probed.len() >= 64 {
-                probed.clear();
-            }
-            probed.insert(missing_luid);
-            true
-        }
+    // Do not burn the one-shot reprobe slot while an existing probe is still running
+    // (e.g., cold-boot probe in flight); if that probe times out before GPU init finishes,
+    // a subsequent check can still retry once cleanly.
+    if CHECK_IN_PROGRESS.load(Ordering::Acquire) {
+        return;
+    }
+    let already_probed = match REPROBED_MISSING_LUIDS.lock() {
+        Ok(g) => g.contains(&missing_luid),
+        Err(p) => p.into_inner().contains(&missing_luid),
     };
-    if should_probe {
+    if already_probed {
+        return;
+    }
+    let _ = spawn_check_process_inner(|| {
         log::info!(
             "vram encoder luid mismatch: live display luid={missing_luid} not in cached {cached_luids:?}; triggering one-shot hwcodec reprobe"
         );
         *CONFIG_SET_BY_IPC.lock().unwrap() = false;
-        spawn_check_process_inner();
-    }
+        let mut probed = match REPROBED_MISSING_LUIDS.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if probed.len() >= 64 {
+            probed.clear();
+        }
+        probed.insert(missing_luid);
+    });
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -894,6 +908,6 @@ pub fn start_check_process() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        spawn_check_process_inner();
+        let _ = spawn_check_process_inner(|| {});
     }
 }

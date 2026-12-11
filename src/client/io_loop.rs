@@ -1606,6 +1606,10 @@ impl<T: InvokeUiSession> Remote<T> {
             limited_fps = custom_fps;
         }
         let last_auto_fps = self.last_auto_fps;
+        // Scale benign burst slack with effective FPS (min of custom_fps & decode_fps) so
+        // 240-500 FPS micro-bursts (~16ms) do not trigger sticky downward ratcheting, while
+        // slow decoders or <= 119 FPS streams keep exact upstream `len > 1`.
+        let queue_burst_slack = (std::cmp::min(custom_fps, min_decode_fps) / 60).clamp(1, 8);
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
@@ -1616,17 +1620,19 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if len > queue_burst_slack && last_auto_fps > limited_fps
+                || len > std::cmp::max(queue_burst_slack, decode_fps / 2)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
-            if len <= 1 {
+            if len <= queue_burst_slack {
                 ctl.idle_counter += 1;
                 if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
                     return Some(true);
                 }
             }
-            if len > 1 {
+            if len > queue_burst_slack {
                 ctl.idle_counter = 0;
             }
             None
@@ -1743,7 +1749,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
                             drop(video_queue);
-                            self.handler.refresh_video(display as _);
+                            let can_refresh = thread
+                                .fps_control
+                                .last_refresh_instant
+                                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                .unwrap_or(true);
+                            if can_refresh {
+                                thread.fps_control.last_refresh_instant = Some(Instant::now());
+                                self.handler.refresh_video(display as _);
+                            }
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
                         }
