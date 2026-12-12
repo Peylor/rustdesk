@@ -43,7 +43,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let icon;
     #[cfg(target_os = "macos")]
     {
-        icon = include_bytes!("../res/mac-tray-dark-x2.png"); // use as template, so color is not important
+        icon = include_bytes!("../res/mac-tray-dark-x2.png"); // full-color Peylor monogram icon matching Windows
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -160,7 +160,7 @@ fn make_tray() -> hbb_common::ResultType<()> {
                 .with_icon(icon.clone());
             #[cfg(target_os = "macos")]
             {
-                builder = builder.with_icon_as_template(true);
+                builder = builder.with_icon_as_template(false);
             }
             #[cfg(target_os = "windows")]
             {
