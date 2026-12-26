@@ -1,16 +1,42 @@
-# Third-Party Licenses & Font Attributions
+# Third-Party Licenses, Trademarks & Font Attributions
 
-Peylor Remote (Community WGC / High-FPS Build, based on RustDesk `1.5.4`) is
-licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)** —
-see `LICENSE` (or upstream `LICENCE`) for the full license text.
-
-No font binaries (`.ttf` / `.otf`) are redistributed in the application bundle.
-For full open-source transparency and conservative compliance with the
-**SIL Open Font License, Version 1.1 (OFL-1.1)**, below are the exact copyright
-notices for every open-source typeface from which static vector glyph outlines
-(`flutter/lib/common/widgets/peylor_branding.dart`, `assets/logo/*.svg/.png/.ico`,
-and application icon assets) were derived, followed by the verbatim SIL OFL-1.1
+Peylor Remote (`Peylor远程`, Community WGC / High-FPS Build, modified on
+`2026-12-12` from official RustDesk `1.5.4` `244a2dc`) is an independent,
+unofficial community fork licensed under the **GNU Affero General Public License
+v3.0 (GNU AGPL-3.0)** — see `LICENSE` (or upstream `LICENCE`) for the full
 license text.
+
+## Trademark & Brand Notices (GNU AGPL-3.0 §7(e))
+
+- **Upstream RustDesk**: `RustDesk` is a name and trademark of the upstream
+  RustDesk project (Purslane Tech Pte. Ltd.). This fork is unaffiliated with and
+  not endorsed by upstream; references to `RustDesk` in documentation,
+  underlying configuration paths, and package filenames are solely for upstream
+  attribution and compatibility.
+- **Peylor Remote**: The `Peylor`, `Peylor Remote`, and `Peylor远程` names and
+  associated logo/icon designs (`assets/logo/peylor-logo.*` and bundled
+  application icons) identify this community build maintained by **佩伊洛
+  (@Peylor)**. While the repository's source code and asset files remain
+  licensed under GNU AGPL-3.0, per **GNU AGPL-3.0 §7(e)** this license does not
+  grant rights under trademark law to use these project names or logos as brand
+  identifiers. Third-party modified redistributions (especially prebuilt
+  binaries or installers) should replace the Peylor name and icons to avoid user
+  confusion (or apply only the unbranded pure technical patches `0001..0011`).
+
+## Open-Source Font Attributions (SIL OFL-1.1)
+
+No font software binaries (`.ttf` / `.otf`) or modified font software are
+redistributed in this repository or application bundle. The static logo/icon
+artwork (`assets/logo/*.svg/.png/.ico`, bundled app icons) and fixed About-card
+vector text graphics (`flutter/lib/common/widgets/peylor_branding.dart`) are
+static graphic works created using the **SIL Open Font License, Version 1.1
+(OFL-1.1)** typefaces listed below (under OFL-1.1 Condition 5, the requirement
+for Font Software to remain under the OFL does not apply to documents or artwork
+created using the Font Software).
+
+For open-source transparency and clear attribution, below are the exact
+copyright notices for each typeface used to render those static graphics,
+followed by the verbatim SIL OFL-1.1 license text.
 
 ---
 
@@ -45,6 +71,7 @@ license text.
 ## Verbatim License Text: SIL Open Font License, Version 1.1
 
 ```text
+-----------------------------------------------------------
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
 -----------------------------------------------------------
 
@@ -80,8 +107,8 @@ or substituting -- in part or in whole -- any of the components of the
 Original Version, by changing formats or by porting the Font Software to a
 new environment.
 
-"Author" refers to any designer, engineer, programmer, technical
-writer or other person who contributed to the Font Software.
+"Author" refers to any designer, engineer, programmer, technical writer
+or other person who contributed to the Font Software.
 
 PERMISSION & CONDITIONS
 Permission is hereby granted, free of charge, to any person obtaining
@@ -105,7 +132,7 @@ Copyright Holder. This restriction only applies to the primary font name as
 presented to the users.
 
 4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
-Software shall not be used to promote, endorse or promote any Modified
+Software shall not be used to promote, endorse or advertise any Modified
 Version, except to acknowledge the contribution(s) of the Copyright
 Holder(s) and the Author(s) or with their explicit written permission.
 
@@ -125,7 +152,8 @@ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
 OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
 COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OR INABILITY
-TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
 ```

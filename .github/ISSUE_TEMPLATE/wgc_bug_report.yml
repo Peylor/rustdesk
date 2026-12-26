@@ -1,0 +1,165 @@
+name: Windows WGC / High-FPS Bug Report & Hardware Feedback (问题反馈与硬件实测)
+description: Report a bug or share hardware test results for Windows WGC/DXGI capture, high-FPS pacing, multi-GPU, HDR, or UAC (中英文均可).
+title: "[WGC-Fix] "
+labels: ["bug", "windows", "wgc-capture"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report a bug or hardware test result for **Peylor Remote (`Peylor远程`) — RustDesk 1.5.4 Windows WGC / DXGI Zero-Copy & High-FPS**.
+
+        **中英文均可填写**（纯技术讨论或代码审阅请直接新建空白 Issue 或前往 Discussions）。
+
+        V3.3.1 live testing covers a **single LAN Windows 10 host** — exact network path, GPU/driver versions, and logs are required for diagnosis. / V3.3.1 实机验证仅覆盖单一局域网 Windows 10 宿主机，请注明网络链路、显卡驱动版本与日志以便定位。
+
+        Note: `> 120 FPS` requires **Peylor Remote on both host and viewer** (unpatched official `1.5.4` servers silently ignore `custom_fps > 120`). / 注：`> 120 FPS` 需要**双端均运行本版本**（未打补丁的官方 `1.5.4` 服务端会静默忽略 `custom_fps > 120`）。
+
+  - type: input
+    id: release_version
+    attributes:
+      label: Release Version / Asset Used (版本与所用文件)
+      description: Release tag and asset type (standalone EXE, dual-file drop-in, DLL-only, or source build). / 发布标签及文件类型（独立 EXE、双文件热替换、单 DLL 或源码自编）。
+      placeholder: "e.g., v1.5.4-wgc-v3.3.1 (rustdesk-1.5.4-x86_64-wgc-fix.exe)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network_environment
+    attributes:
+      label: Network Environment (网络环境)
+      description: Network path used during the session. / 实际网络链路。
+      options:
+        - Wired LAN (direct / 有线局域网直连)
+        - Local Wi-Fi (LAN / 无线局域网)
+        - Public Internet / Cross-Region WAN (direct / 公网 P2P 直连)
+        - Relayed via hbbr / Public Server (中继转发)
+        - Cellular / High-Jitter Network (蜂窝或高抖动网络)
+    validations:
+      required: true
+
+  - type: input
+    id: windows_build
+    attributes:
+      label: Windows Version & Build Number (系统版本与内部版本号)
+      description: Run `winver` or `[System.Environment]::OSVersion.Version` in PowerShell. / 运行 `winver` 查看精确版本号。
+      placeholder: "e.g., Windows 11 24H2 (Build 26100.xxxx) or Windows 10 22H2 (Build 19045.xxxx)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: gpu_info
+    attributes:
+      label: GPU Model(s) & Driver Version (显卡型号与驱动版本)
+      description: List all active GPUs (iGPU + dGPU if hybrid/multi-GPU) and exact driver versions. / 列出全部启用显卡（核显 + 独显）及精确驱动版本。
+      placeholder: |
+        - dGPU: NVIDIA RTX xxxx (Driver xxx.xx)
+        - iGPU: AMD Radeon Vega / Intel UHD (Driver xx.xx)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_type
+    attributes:
+      label: Display Adapter Type (显示器类型)
+      description: Physical display, virtual display (IDD), or mixed setup. / 物理屏、虚拟屏或混合环境。
+      options:
+        - Physical display only (仅物理显示器)
+        - Virtual display only (仅虚拟屏：Amyuni / IddSampleDriver / Parsec VDD / GameViewer / 其他 IDD)
+        - Mixed (Physical + Virtual display / 物理屏 + 虚拟屏)
+        - Headless / HDMI or DP dummy plug (无头主机 / 显卡欺骗器)
+    validations:
+      required: true
+
+  - type: input
+    id: display_details
+    attributes:
+      label: Display Resolution, Refresh Rate, HDR & Virtual Driver Details (分辨率、刷新率、HDR 与虚拟屏驱动版本)
+      description: Resolution, Hz, HDR on/off, and virtual display driver name/version if applicable. / 分辨率、刷新率、HDR 状态，使用虚拟屏时注明驱动名与版本。
+      placeholder: "e.g., 3840x2160 @120Hz, HDR Off, physical monitor or virtual display driver vX.Y"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: RustDesk Host Install Mode (被控端运行模式)
+      options:
+        - Installed Windows Service (NT AUTHORITY\SYSTEM — Mode 2 --wgc-helper / 模式 2 系统服务)
+        - Portable / Interactive User Session (Mode 1 In-Process WGC / 模式 1 便携交互)
+        - Dual-File Safe Drop-In on Official 1.5.4 (librustdesk.dll + data/app.so / 双文件热替换)
+        - DLL-Only Safe Drop-In on Official 1.5.4 (librustdesk.dll only / 仅替换 DLL)
+        - Self-compiled from pure technical patches (0001..0011 / 纯技术补丁自编)
+        - Self-compiled from full release branch / patch series (0001..0013 / 0001..0014 / 全量分支自编)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: capture_backend_env
+    attributes:
+      label: RUSTDESK_WIN_CAPTURE_BACKEND Setting (采集后端环境变量)
+      options:
+        - Unset / auto (default / 默认)
+        - wgc
+        - dxgi
+        - gdi
+    validations:
+      required: true
+
+  - type: dropdown
+    id: fps_pacer_env
+    attributes:
+      label: RUSTDESK_FPS_PACER_MODE Setting (定速模式环境变量)
+      options:
+        - Unset / default (upstream slow-start preserved / 默认保留上游慢启动)
+        - direct (LAN-only opt-in / 仅限局域网直达目标帧率)
+    validations:
+      required: true
+
+  - type: input
+    id: client_info
+    attributes:
+      label: Viewer Client OS, Version, Codec, Custom FPS (More?) & Bitrate Setting (主控端系统、版本、编码、帧率与码率设置，是否勾选「更多」)
+      placeholder: "e.g., Windows V3.3.1 (or macOS official 1.5.4), H265 HW, custom_fps=120 (or More 240), bitrate=400%"
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to Reproduce & Observed vs Expected Behavior (复现步骤与现象描述)
+      description: Exact reproduction steps (e.g., cold reboot, UAC prompt, Win+Alt+B HDR toggle, monitor switch, More FPS, >=2x FPS shift, relative mouse). / 精确复现步骤与实际/预期行为。
+      placeholder: |
+        1. Connect to host / 连接宿主机...
+        2. Trigger / 触发操作...
+        3. Observed / 实际现象...
+        4. Expected / 预期行为...
+    validations:
+      required: true
+
+  - type: textarea
+    id: health_check_output
+    attributes:
+      label: Output of scripts/check_rustdesk_wgc_health.ps1 (健康巡检脚本输出，可选)
+      description: "If using `bundle.zip`, run `powershell -ExecutionPolicy Bypass -File .\\scripts\\check_rustdesk_wgc_health.ps1 -SampleSeconds 30` inside the extracted folder (redact usernames/hostnames/IPs). Leave blank for standalone `.exe`. / 使用 `bundle.zip` 时附此输出（脱敏用户名/主机名/IP）；独立 `.exe` 可留空。"
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: relevant_logs
+    attributes:
+      label: Relevant RustDesk Capture / Video Logs (相关日志，可选)
+      description: Server log excerpt around the failure timestamp (redact device IDs and private IPs). / 故障时间点前后的服务端日志片段（脱敏设备 ID 与私有 IP）。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checklist (提交前确认)
+      options:
+        - label: Verified downloaded asset SHA256 against `RELEASE_ASSETS_SHA256SUMS.txt`. (已核对下载文件 SHA256，可选)
+          required: false
+        - label: Redacted private IPs, relay credentials, and personal usernames from pasted logs. (已脱敏日志中的私有 IP、中继密钥与个人用户名)
+          required: true

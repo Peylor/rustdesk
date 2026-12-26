@@ -1,3 +1,13 @@
+<!-- peylor-community-banner -->
+> [!NOTE]
+> **Peylor远程 (`Peylor Remote`)** — 基于官方 [RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`) 的独立非官方社区构建（GNU AGPL-3.0，修改日期 `2026-12-12`，与官方 RustDesk / Purslane Tech Pte. Ltd. 无关联），面向 Windows `SYSTEM` 服务下的零依赖 WGC / DXGI 零拷贝采集与局域网高刷新率（120–500 Hz）场景。
+> - **中文说明与安装指南**：[`README_WGC_FIX_ZH.md`](README_WGC_FIX_ZH.md) · **设计说明**：[`DESIGN_NOTES.md`](DESIGN_NOTES.md) · **安全与离线校验**：[`SECURITY.md`](SECURITY.md) · **预编译包下载**：[Releases](https://github.com/Peylor/rustdesk/releases)
+>
+> **Peylor Remote (`Peylor远程`)** — An independent, unofficial community build based on official [RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`) under GNU AGPL-3.0 (modified `2026-12-12`; not affiliated with RustDesk or Purslane Tech Pte. Ltd.), targeting zero-dependency Windows `SYSTEM`-service WGC/DXGI zero-copy capture and LAN high-refresh streaming (120–500 Hz).
+> - **Documentation & Install Guide**: [`README_WGC_FIX.md`](README_WGC_FIX.md) · **Security & Verification**: [`SECURITY.md`](SECURITY.md) · **Multi-GPU Plan**: [`MULTI_GPU_HIGH_FPS_TUNING_PLAN.md`](MULTI_GPU_HIGH_FPS_TUNING_PLAN.md) · **Downloads**: [Releases](https://github.com/Peylor/rustdesk/releases)
+
+---
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •
