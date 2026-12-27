@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" width="1040" height="430">
+  <title>Peylor Remote Windows SYSTEM 服务 WGC 零拷贝显存直通架构</title>
+  <defs>
+    <marker id="arrow-hot" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#9B7BFF"/>
+    </marker>
+    <marker id="arrow-neutral" viewBox="0 0 10 10" refX="8.2" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7d8590"/>
+    </marker>
+    <style>
+      .t-sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; }
+      .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1040" height="430" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="1039" height="429" rx="8" fill="none" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Top Header -->
+  <rect x="24" y="21" width="3" height="16" rx="1.5" fill="#9B7BFF"/>
+  <text x="36" y="34" class="t-sans" font-size="14" font-weight="600" fill="#e6edf3">Windows SYSTEM 服务 WGC 零拷贝显存直通架构</text>
+
+  <!-- Minimal top-right legend -->
+  <line x1="760" y1="29" x2="784" y2="29" stroke="#9B7BFF" stroke-width="2" marker-end="url(#arrow-hot)"/>
+  <text x="794" y="33" class="t-sans" font-size="11" fill="#c9d1d9">显存零拷贝热路径</text>
+  <line x1="908" y1="29" x2="932" y2="29" stroke="#6e7681" stroke-width="1.3" stroke-dasharray="3.5 3"/>
+  <text x="940" y="33" class="t-sans" font-size="11" fill="#8b949e">辅助 / 回退</text>
+  <line x1="24" y1="50" x2="1016" y2="50" stroke="#21262d" stroke-width="1"/>
+
+  <!-- ====================================================================== -->
+  <!-- 1. INPUT NODE (Left, vertically aligned to WGC Capture node y=144)     -->
+  <!-- ====================================================================== -->
+  <g>
+    <rect x="24" y="106" width="122" height="96" rx="6" fill="#141416" stroke="#30363d" stroke-width="1.2"/>
+    <text x="85" y="131" text-anchor="middle" class="t-mono" font-size="12.5" font-weight="600" fill="#e6edf3">HMONITOR</text>
+    <line x1="38" y1="142" x2="132" y2="142" stroke="#262b33" stroke-width="1"/>
+    <text x="85" y="164" text-anchor="middle" class="t-sans" font-size="12" fill="#c9d1d9">物理屏 · 虚拟屏</text>
+    <text x="85" y="186" text-anchor="middle" class="t-sans" font-size="10.5" fill="#8b949e">零第三方驱动依赖</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- 2. GROUP 1: 用户会话 · wgc-helper                                       -->
+  <!-- ====================================================================== -->
+  <g>
+    <rect x="174" y="68" width="214" height="244" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <path d="M 182 68 H 380 A 8 8 0 0 1 388 76 V 96 H 174 V 76 A 8 8 0 0 1 182 68 Z" fill="#1c2128"/>
+    <line x1="174" y1="96" x2="388" y2="96" stroke="#30363d" stroke-width="1"/>
+    <text x="188" y="86" class="t-sans" font-size="11.5" font-weight="600" fill="#e6edf3">用户会话</text>
+    <text x="374" y="86" text-anchor="end" class="t-mono" font-size="10.5" fill="#8b949e">--wgc-helper</text>
+
+    <!-- Node 1A: WGC 采帧 (WinRT) [y=114..174, center y=144] -->
+    <rect x="188" y="114" width="186" height="60" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1.1"/>
+    <text x="281" y="139" text-anchor="middle" class="t-sans" font-size="12.5" font-weight="600" fill="#e6edf3">WGC 采帧 (WinRT)</text>
+    <text x="281" y="159" text-anchor="middle" class="t-mono" font-size="10" fill="#8b949e">Windows.Graphics.Capture</text>
+
+    <!-- Vertical hot arrow: 1A -> 1B -->
+    <line x1="281" y1="174" x2="281" y2="201" stroke="#9B7BFF" stroke-width="1.8" marker-end="url(#arrow-hot)"/>
+
+    <!-- Node 1B: 双槽共享显存纹理 [y=205..275, center y=240] -->
+    <rect x="188" y="205" width="186" height="70" rx="6" fill="#14141b" stroke="#9B7BFF" stroke-width="1.3"/>
+    <text x="281" y="233" text-anchor="middle" class="t-sans" font-size="12.5" font-weight="600" fill="#f0f2f5">双槽共享显存纹理</text>
+    <text x="281" y="256" text-anchor="middle" class="t-mono" font-size="10.5" fill="#b7a0ff">D3D11 NT 句柄 0x802</text>
+
+    <!-- Group 1 footer -->
+    <text x="281" y="299" text-anchor="middle" class="t-sans" font-size="10.5" fill="#8b949e">Job Object 绑定主服务回收</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- 3. GROUP 2: SYSTEM 服务 · rustdesk.exe                                  -->
+  <!-- ====================================================================== -->
+  <g>
+    <rect x="560" y="68" width="456" height="244" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+    <path d="M 568 68 H 1008 A 8 8 0 0 1 1016 76 V 96 H 560 V 76 A 8 8 0 0 1 568 68 Z" fill="#1c2128"/>
+    <line x1="560" y1="96" x2="1016" y2="96" stroke="#30363d" stroke-width="1"/>
+    <text x="574" y="86" class="t-sans" font-size="11.5" font-weight="600" fill="#e6edf3">SYSTEM 服务</text>
+    <text x="1002" y="86" text-anchor="end" class="t-mono" font-size="10.5" fill="#8b949e">rustdesk.exe · NT AUTHORITY\SYSTEM</text>
+
+    <!-- Upper control / lifecycle strip inside Group 2 -->
+    <rect x="574" y="114" width="428" height="44" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1"/>
+    <text x="588" y="132" class="t-sans" font-size="10.8" font-weight="600" fill="#c9d1d9">控制面与生命周期保护</text>
+    <text x="588" y="149" class="t-sans" font-size="10.2" fill="#8b949e">CaptureService 预检 · 按屏指数退避 · 冷重启 LUID 校验 · 1000 ms GPU 围栏</text>
+
+    <!-- Hot-path sublabel -->
+    <text x="574" y="187" class="t-sans" font-size="10.5" fill="#b7a0ff">显存直通数据面（省去消费端二次 CopyResource）</text>
+
+    <!-- Node 2A: OpenSharedResource1 [y=203..277, center y=240] -->
+    <rect x="574" y="203" width="138" height="74" rx="6" fill="#14141b" stroke="#9B7BFF" stroke-width="1.25"/>
+    <text x="643" y="232" text-anchor="middle" class="t-mono" font-size="10.6" font-weight="600" fill="#f0f2f5">OpenSharedResource1</text>
+    <text x="643" y="254" text-anchor="middle" class="t-sans" font-size="10.2" fill="#8b949e">双端即时 CloseHandle</text>
+
+    <!-- Hot arrow 2A -> 2B (at exact y=240) -->
+    <line x1="712" y1="240" x2="730" y2="240" stroke="#9B7BFF" stroke-width="1.8" marker-end="url(#arrow-hot)"/>
+
+    <!-- Node 2B: D3D11 VideoProcessorBlt [y=203..277, center y=240] -->
+    <rect x="734" y="203" width="134" height="74" rx="6" fill="#14141b" stroke="#9B7BFF" stroke-width="1.25"/>
+    <text x="801" y="227" text-anchor="middle" class="t-mono" font-size="10.5" font-weight="600" fill="#f0f2f5">D3D11</text>
+    <text x="801" y="243" text-anchor="middle" class="t-mono" font-size="10.5" font-weight="600" fill="#f0f2f5">VideoProcessorBlt</text>
+    <text x="801" y="263" text-anchor="middle" class="t-sans" font-size="10" fill="#8b949e">显存内色彩 / 缩放</text>
+
+    <!-- Hot arrow 2B -> 2C (at exact y=240) -->
+    <line x1="868" y1="240" x2="886" y2="240" stroke="#9B7BFF" stroke-width="1.8" marker-end="url(#arrow-hot)"/>
+
+    <!-- Node 2C: 硬件编码 NVENC / AMF / QSV [y=203..277, center y=240] -->
+    <rect x="890" y="203" width="112" height="74" rx="6" fill="#14141b" stroke="#9B7BFF" stroke-width="1.25"/>
+    <text x="946" y="229" text-anchor="middle" class="t-sans" font-size="12" font-weight="600" fill="#f0f2f5">硬件编码</text>
+    <text x="946" y="250" text-anchor="middle" class="t-mono" font-size="10.2" fill="#b7a0ff">NVENC / AMF</text>
+    <text x="946" y="265" text-anchor="middle" class="t-mono" font-size="10.2" fill="#b7a0ff">QSV</text>
+
+    <!-- Clean muted annotation inside Group 2 footer -->
+    <text x="788" y="300" text-anchor="middle" class="t-sans" font-size="10.8" fill="#c9d1d9">全程显存内直通 · 无 CPU / PCIe 像素回读（4K@120 实测 TX 4.3–7.0 MB/s）</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- 4. CROSS-BOUNDARY ARROWS & IPC BRIDGE (drawn AFTER containers so       -->
+  <!--    arrowheads never hide behind container fills!)                      -->
+  <!-- ====================================================================== -->
+  <g>
+    <!-- Arrow 1: HMONITOR (146, 144) -> WGC 采帧 (188, 144) -->
+    <line x1="146" y1="144" x2="185" y2="144" stroke="#7d8590" stroke-width="1.6" marker-end="url(#arrow-neutral)"/>
+
+    <!-- Subtle session-boundary dashed hairline -->
+    <line x1="474" y1="74" x2="474" y2="180" stroke="#262c36" stroke-width="1" stroke-dasharray="3 4"/>
+    <line x1="474" y1="298" x2="474" y2="310" stroke="#262c36" stroke-width="1" stroke-dasharray="3 4"/>
+
+    <!-- Top protocol badge -->
+    <rect x="408" y="186" width="132" height="22" rx="4" fill="#14141b" stroke="#453b66" stroke-width="1"/>
+    <text x="474" y="201" text-anchor="middle" class="t-mono" font-size="10.5" font-weight="600" fill="#cbb9ff">Named Pipe IPC</text>
+
+    <!-- Straight horizontal hot-path arrow at exact y=240: Node 1B (374,240) -> Node 2A (574,240) -->
+    <line x1="374" y1="240" x2="571" y2="240" stroke="#9B7BFF" stroke-width="2" marker-end="url(#arrow-hot)"/>
+
+    <!-- Protocol security & handshake notes below arrow -->
+    <text x="474" y="261" text-anchor="middle" class="t-sans" font-size="10.5" fill="#c9d1d9">SID / PID 校验 · 拒远程连接</text>
+    <text x="474" y="279" text-anchor="middle" class="t-mono" font-size="9.8" fill="#8b949e">CMD_HANDLES_OPENED</text>
+    <text x="474" y="294" text-anchor="middle" class="t-sans" font-size="10" fill="#8b949e">同步握手</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- 5. BOTTOM AUXILIARY / FALLBACK ROW (Dashed, subordinate muted gray)    -->
+  <!-- ====================================================================== -->
+  <g>
+    <!-- Left/Center: Interactive / Portable mode -->
+    <rect x="24" y="334" width="632" height="72" rx="6" fill="#11151b" stroke="#30363d" stroke-width="1.1" stroke-dasharray="5 4"/>
+    <text x="42" y="359" class="t-sans" font-size="11.5" font-weight="600" fill="#c9d1d9">交互会话 / 便携模式</text>
+    <text x="42" y="384" class="t-sans" font-size="10.8" fill="#8b949e">进程内 WGC（VRAM 硬编直通 VideoProcessorBlt，软编 / HWRAM 走常规路径；不拉起 --wgc-helper）</text>
+
+    <!-- Right: Fallback chain -->
+    <rect x="672" y="334" width="344" height="72" rx="6" fill="#11151b" stroke="#30363d" stroke-width="1.1" stroke-dasharray="5 4"/>
+    <text x="690" y="359" class="t-sans" font-size="11.5" font-weight="600" fill="#c9d1d9">异常 / 旧驱动 / UAC 回退</text>
+    <text x="690" y="384" class="t-mono" font-size="11.5" fill="#8b949e">KMT → DXGI → GDI</text>
+    <text x="822" y="384" class="t-sans" font-size="10.5" fill="#6e7681">（支持环境变量切 dxgi）</text>
+  </g>
+</svg>

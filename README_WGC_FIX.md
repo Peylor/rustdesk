@@ -1,34 +1,27 @@
 <p align="center">
-  <img src="assets/logo/peylor-logo.svg" alt="Peylor Remote" width="160" /><br>
+  <img src="assets/logo/peylor-logo.svg" alt="Peylor Remote" width="64" /><br>
   <strong>English</strong> | <a href="README_WGC_FIX_ZH.md">中文</a> | <a href="DESIGN_NOTES.md">Design Notes (中文)</a> | <a href="SECURITY.md#english">Security</a> | <a href="https://github.com/Peylor/rustdesk/releases">Releases</a>
 </p>
 
-# Peylor Remote (`Peylor远程`) — RustDesk 1.5.4 Windows WGC / DXGI Zero-Copy & High-FPS (V3.3.1)
+# RustDesk 1.5.4 Windows WGC Zero-Copy Build (Peylor Remote · V3.3.1)
 
 [![Base](https://img.shields.io/badge/RustDesk-1.5.4%20%28244a2dc%29-blue?style=flat-square)](https://github.com/rustdesk/rustdesk/releases/tag/1.5.4)
 [![Release](https://img.shields.io/badge/Release-v1.5.4--wgc--v3.3.1-9B7BFF?style=flat-square)](https://github.com/Peylor/rustdesk/releases/tag/v1.5.4-wgc-v3.3.1)
 [![License](https://img.shields.io/badge/License-GNU%20AGPL--3.0-green?style=flat-square)](LICENCE)
-[![CRT](https://img.shields.io/badge/CRT-Static%20%2FMT%20%280%20Dynamic%29-brightgreen?style=flat-square)](#verified-test-results)
-[![ABI](https://img.shields.io/badge/DLL%20ABI%20Parity-345%2F345%20Exact-brightgreen?style=flat-square)](#verified-test-results)
-[![Deps](https://img.shields.io/badge/New%20Cargo%20Deps-0%20%28Lockfile%20Untouched%29-brightgreen?style=flat-square)](#build-from-source)
 
-**Peylor Remote (`Peylor远程`)** is an independent, unofficial community build modified on **2026-12-12** from official **[RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`)** under **GNU AGPL-3.0** ([`LICENCE`](LICENCE)). Thanks to the upstream team and contributors for the cross-platform `1.5.4` foundation.
+An independent, unofficial community build modified on **2026-12-12** from official **[RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`)** under **GNU AGPL-3.0** ([`LICENCE`](LICENCE)). Thanks to the upstream team and contributors for the cross-platform `1.5.4` foundation. To respect upstream trademarks and avoid confusion with official RustDesk releases (per **GNU AGPL-3.0 §7(e)**), prebuilt binaries use the **`Peylor Remote` (`Peylor远程`)** identifier; the underlying technical patchset (`0001..0011`) contains zero branding changes and builds cleanly with stock appearance.
 
-This fork targets **Windows `NT AUTHORITY\SYSTEM` service capture (physical and virtual displays alike) and LAN high-refresh (120–500 Hz) streaming** under three hard constraints:
-- **Wire-compatible**: `hbb_common` is untouched; official 1.5.4 clients and `hbbs`/`hbbr` servers interoperate directly within 5–120 FPS (`> 120 FPS` requires Peylor Remote on both ends).
-- **Zero new dependencies**: `Cargo.toml` and `Cargo.lock` are untouched; all WGC / D3D11 / IPC code loads only native Windows DLLs from `System32`.
+This build focuses on fixing **Windows `NT AUTHORITY\SYSTEM` service capture (physical and virtual displays alike)** on RustDesk 1.5.4 — including ~5-second `DXGI_ERROR_ACCESS_LOST` stalls and handle growth on virtual displays, post-reboot fallback out of zero-copy VRAM, Win10 WGC unload faults, and UAC fallback loops — under three hard constraints:
+- **Wire-compatible**: Protocol unchanged (`hbb_common` untouched); official 1.5.4 clients and `hbbs`/`hbbr` servers interoperate directly.
+- **Zero new dependencies**: `Cargo.toml` and `Cargo.lock` are untouched; added Windows capture and high-resolution timer code calls native Windows system APIs directly without adding new third-party crates.
 - **Clean commit split**: Pure technical fixes (`0001..0011`) are strictly separated from optional UI/icon/no-autoupdate commits (`0012..0014`).
 
 Engineering trade-offs: [`DESIGN_NOTES.md`](DESIGN_NOTES.md) *(Chinese)*. Verification policy: [`SECURITY.md`](SECURITY.md#english). Trademark notices & SIL OFL-1.1 attributions: [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
-> **Technical Discussions (English / Chinese)**: Discussions on WGC capture, shared-VRAM zero-copy, cold-boot LUID recovery, UAC, or high-FPS pacing — and hardware test reports — are welcome in English or Chinese via [Issues](https://github.com/Peylor/rustdesk/issues) or Discussions. Due to work, I don't check email or notifications regularly and catch up when time permits; no reply means I haven't checked my email yet.
+> **Technical Discussions (English / Chinese)**: Discussions on WGC capture, shared-VRAM zero-copy, cold-boot LUID recovery, or UAC — and hardware test reports — are welcome in English or Chinese via [Issues](https://github.com/Peylor/rustdesk/issues) or Discussions. Due to work, I don't check email or notifications regularly and catch up when time permits; no reply means I haven't checked my email yet.
 
 > [!IMPORTANT]
-> **Tested Scope**
->
-> Live hardware verification covers a **single LAN Windows 10 host** (`Win10 Enterprise LTSC 2021 Build 19044.1288`, `RTX 2080 Ti Driver 621.47`, `Ryzen 7 5700G Vega WDDM 31.0.21925.1001`, `GameViewer Virtual Display Adapter 15.6.5.199` SDR — existing virtual display on the test host only; zero code references or dependency on third-party display drivers), plus one cross-Internet P2P direct-link observation (~5 ms observed delay, HEVC HW decode, 60 FPS nominal / 120–126 FPS peaks, 3.75 Mbps target, 0.08–2 Mbps static).
->
-> General WAN/relay/high-jitter Wi-Fi, other GPUs/drivers, physical HDR10 monitors, and Windows 11 have not been systematically tested; revert to `dxgi` via env var or reinstall official 1.5.4 if issues occur.
+> **Tested Scope**: Live verification covers a **single LAN Windows 10 host** (`Win10 LTSC 2021 19044.1288`, `RTX 2080 Ti 621.47`, `Ryzen 7 5700G Vega`) plus one cross-Internet P2P direct-link observation (~5 ms observed delay, HEVC HW decode). General WAN/relay/high-jitter Wi-Fi, other GPUs/drivers, physical HDR10 monitors, and Windows 11 have not been systematically tested — see [Tested Hardware & Empirical Scope](#tested-hardware--empirical-scope) and [Known Limitations](#known-limitations) below; revert to `dxgi` via env var or reinstall official 1.5.4 if issues occur.
 
 ---
 
@@ -40,7 +33,7 @@ Engineering trade-offs: [`DESIGN_NOTES.md`](DESIGN_NOTES.md) *(Chinese)*. Verifi
 | :--- | :--- | :--- | :--- |
 | **[Path 1 — Standalone EXE](#path-1--standalone-exe-portable-or-fresh-install)** *(Recommended)* | Fresh install, portable use, or migrating official 1.5.4 without Python | `rustdesk-1.5.4-x86_64-wgc-fix.exe` | Verify SHA256; run directly for portable mode, or click **Install** for `SYSTEM` service. Official 1.5.4 migration: back up configs and uninstall locally before installing. |
 | **[Path 2 — Safe Drop-In Bundle](#path-2--safe-drop-in-on-official-154-requires-64-bit-python-38)** | Remote atomic replacement with 120s watchdog rollback, or DLL-only keeping official Flutter UI | `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip` | Extract ZIP, open **Administrator PowerShell**, run `verify_release_bundle.ps1`, then `deploy_librustdesk_safe.ps1`. |
-| **[Path 3 — Build From Source](#build-from-source)** | Independent audit, unbranded (`0001..0011`) builds, or macOS `.dmg` self-builds | `patches/0001..0013` (13 Windows-relevant) + branch `0014` (macOS tray only) + optional `hwcodec_v31_high_fps_presets.patch` | Apply onto official tag `1.5.4` (`244a2dc`), sync submodules, generate Flutter-Rust bridge, run tests, and build `--locked --release`. |
+| **[Path 3 — Build From Source](#build-from-source)** | Independent audit, unbranded (`0001..0011`) builds, or macOS self-builds | `patches/0001..0013` inside `bundle.zip` (13 Windows-relevant) + branch `0014` (macOS tray only) + optional `hwcodec_v31_high_fps_presets.patch` | Apply onto official tag `1.5.4` (`244a2dc`), sync submodules, generate Flutter-Rust bridge, run tests, and build `--locked --release`. |
 
 ### Path 1 — Standalone EXE (Portable or Fresh Install)
 
@@ -53,13 +46,13 @@ Engineering trade-offs: [`DESIGN_NOTES.md`](DESIGN_NOTES.md) *(Chinese)*. Verifi
 
 *For local installs, use Path 1 above (no Python required). Path 2 provides atomic replacement with 120s watchdog rollback for remote hosts, or DLL-only deployment keeping the official Flutter UI.*
 
-Extract `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip` (29 deliverables + `SHA256SUMS.txt` = 30 pure-ASCII paths) and run in **Administrator PowerShell** inside the extracted directory (`verify_release_bundle.ps1` has zero external deps; `deploy_librustdesk_safe.ps1` requires 64-bit Python >= 3.8 in `PATH`):
+Extract `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip` (32 deliverables + `SHA256SUMS.txt` = 33 pure-ASCII paths) and run in **Administrator PowerShell** inside the extracted directory (`verify_release_bundle.ps1` has zero external deps; `deploy_librustdesk_safe.ps1` requires 64-bit Python >= 3.8 in `PATH`):
 
 ```powershell
 # 1. Offline integrity check (built-in PowerShell 5.1, zero external deps)
 powershell -ExecutionPolicy Bypass -File .\scripts\verify_release_bundle.ps1 -BundleDir . -RequireNoExtraFiles
 
-# 2A. Dual-file drop-in (WGC + 500 FPS More UI + 250 Hz relative mouse + Peylor theme + disabled auto-update)
+# 2A. Dual-file drop-in (librustdesk.dll + data/app.so: WGC backend + optional UI/no-autoupdate)
 #     Service restart briefly disconnects the session; reconnect and run the printed Set-Content
 #     command within 120s, or the watchdog rolls both files back automatically.
 #     Backups (.bak.<timestamp>) are stored in %ProgramData%\rustdesk-deploy\
@@ -75,19 +68,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
     -ConfirmTimeoutSec 120
 ```
 
-### Enabling > 120 FPS
-
-1. **Run Peylor Remote on both host and viewer** (unpatched official 1.5.4 servers ignore `custom_fps > 120`; sustained frame rate depends on GPU encode/decode headroom, monitor refresh rate, and network bandwidth; systematic live testing covers Windows 10 on both ends).
-2. In the session toolbar, open **Display Settings → Image Quality → Custom**, check **FPS ☑ More**, and set target FPS (5–500, 1 FPS steps; default remains 5–120 FPS with upstream slow-start).
-3. **Check Bitrate ☑ More and set 300%–600% on LAN** (RustDesk's base bitrate scales with resolution rather than FPS).
-
 ---
 
 ## Architecture & Key Changes
 
 The branch contains **14 code commits** (plus repository docs/templates), with `Cargo.toml` / `Cargo.lock` untouched and pure technical fixes cleanly separated from optional branding:
 
-### 1. Pure Technical Patchset (`0001..0011`, `328dff3..e883cac`)
+### 1. Pure Technical Patchset (`0001..0011`, `328dff3..e883cac0`)
 
 - **Dual-Mode Zero-Dependency WGC (`0001..0004`)**: Eliminates ~5-second `DXGI_ERROR_ACCESS_LOST` stalls and ~2:1 handle growth observed on virtual displays ([rustdesk#17169](https://github.com/rustdesk/rustdesk/discussions/17169)), and fixes upstream DXGI `release_frame()` ordering and multi-GPU empty-adapter enumeration.
   - **Mode 1 (Portable / Interactive)**: In-process `Windows.Graphics.Capture` with immediate frame release.
@@ -104,6 +91,17 @@ The branch contains **14 code commits** (plus repository docs/templates), with `
   - Preserves default 5–120 FPS and slow-start; per-session FPS **More** unlocks 5–500 FPS (2.00 ms/frame leaves ~1 ms margin for RustDesk's 1 ms integer PTS timebase, guarded by monotonic 1 ms PTS enforcement; optional LAN `RUSTDESK_FPS_PACER_MODE=direct`).
   - Upgrades client `fps_calculate` to microsecond precision (`>= 250 ms` / `<= 120` frames), scales `queue_burst_slack` by `min(custom_fps, min_decode_fps) / 60` (`1..=8`), adds a 2s `force_push` `refresh_video` cooldown, serializes 4 ms (250 Hz) relative-mouse flushes with NTP-safe 250 ms recenter protection, silences 1 Hz VRAM poll log spam, guards `>= 8 ms` portable GDI polling, and adds explicit Linux DRM `u8::MAX` clamp.
 
+#### Enabling > 120 FPS (Optional LAN Control)
+
+1. **Run Peylor Remote on both host and viewer** (unpatched official 1.5.4 servers ignore `custom_fps > 120`; sustained frame rate depends on GPU encode/decode headroom, monitor refresh rate, and network bandwidth; systematic live testing covers Windows 10 on both ends).
+2. In the session toolbar, open **Display Settings → Image Quality → Custom**, check **FPS ☑ More**, and set target FPS (5–500, 1 FPS steps; default remains 5–120 FPS with upstream slow-start).
+3. **Check Bitrate ☑ More and set 300%–600% on LAN** (RustDesk's base bitrate scales with resolution rather than FPS).
+
+<p align="center">
+  <img src="assets/screenshots/peylor-custom-fps-500-dark.png" alt="Custom Image Quality 5-500 FPS Dialog (Simplified Chinese UI)" width="520" /><br>
+  <em>Simplified Chinese UI shown — top checkbox: Bitrate ☑ More; bottom checkbox: FPS ☑ More.</em>
+</p>
+
 ### 2. Optional Peylor Remote Theme, Icons & Disabled Auto-Update (`0012..0014`, `52ce9d8..8376469`)
 
 Strictly after `0011` (`0014` `8376469` modifies only macOS menu-bar tray icons with zero impact on Windows binaries, so Windows `bundle.zip` ships `0001..0013`):
@@ -111,6 +109,11 @@ Strictly after `0011` (`0014` `8376469` modifies only macOS menu-bar tray icons 
 - Black-and-white Peylor icon pack (typeset using `Pinyon Script`) replacing blue icons across Windows, macOS, and Linux (`0014` aligns the macOS menu-bar badge; primary `assets/logo/peylor-logo.{png,ico,svg}` ships in the bundle, with 4 archived SIL OFL-1.1 alternates in repo `assets/logo/`).
 - Centered About card retaining upstream GNU AGPL-3.0 copyright, 2026-12-12 modification date, and clickable license link, with static vector text outlines drawn in code (zero bundled font binaries; attributions in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)).
 - Disables upstream auto-update checks and lower-version upgrade banners across Rust & Flutter to prevent silent or accidental overwrites back to unpatched upstream (first-time **Install** and underlying `APP_NAME = "RustDesk"` config layout remain intact; see [`SECURITY.md`](SECURITY.md#english)).
+
+<p align="center">
+  <img src="assets/screenshots/peylor-home-dark.png" alt="Peylor Remote Dark Home Window (Simplified Chinese UI)" width="680" /><br>
+  <em>Optional dark charcoal-lavender UI shown in Simplified Chinese.</em>
+</p>
 
 ---
 
@@ -181,14 +184,14 @@ cd rustdesk
 git checkout 244a2dc  # official tag 1.5.4
 git submodule update --init --recursive
 
-# 1. Pure technical patchset (0001..0011 — no branding changes)
-git am /path/to/patches/0001-*.patch /path/to/patches/0002-*.patch /path/to/patches/0003-*.patch \
-       /path/to/patches/0004-*.patch /path/to/patches/0005-*.patch /path/to/patches/0006-*.patch \
-       /path/to/patches/0007-*.patch /path/to/patches/0008-*.patch /path/to/patches/0009-*.patch \
-       /path/to/patches/0010-*.patch /path/to/patches/0011-*.patch
+# 1. Pure technical patchset (0001..0011, from patches/ inside extracted bundle.zip — no branding changes)
+git am /path/to/bundle/patches/0001-*.patch /path/to/bundle/patches/0002-*.patch /path/to/bundle/patches/0003-*.patch \
+       /path/to/bundle/patches/0004-*.patch /path/to/bundle/patches/0005-*.patch /path/to/bundle/patches/0006-*.patch \
+       /path/to/bundle/patches/0007-*.patch /path/to/bundle/patches/0008-*.patch /path/to/bundle/patches/0009-*.patch \
+       /path/to/bundle/patches/0010-*.patch /path/to/bundle/patches/0011-*.patch
 
 # 2. Optional: Peylor Remote UI theme, black-and-white icons, About card & disabled auto-update (0012..0013)
-git am /path/to/patches/0012-*.patch /path/to/patches/0013-*.patch
+git am /path/to/bundle/patches/0012-*.patch /path/to/bundle/patches/0013-*.patch
 # macOS self-builders can also cherry-pick 0014 (8376469) from feat/wgc-dxgi-fix-1.5.4 for the menu-bar badge icon.
 
 # 3. Optional for source builds (already included in prebuilt binaries): run `cargo fetch --locked`, then apply

@@ -1,6 +1,6 @@
 # Third-Party Licenses, Trademarks & Font Attributions
 
-Peylor Remote (`Peylor远程`, Community WGC / High-FPS Build, modified on
+Peylor Remote (`Peylor远程`, Community Windows WGC Zero-Copy Build, modified on
 `2026-12-12` from official RustDesk `1.5.4` `244a2dc`) is an independent,
 unofficial community fork licensed under the **GNU Affero General Public License
 v3.0 (GNU AGPL-3.0)** — see `LICENSE` (or upstream `LICENCE`) for the full

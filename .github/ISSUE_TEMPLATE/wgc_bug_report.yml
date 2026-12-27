@@ -1,12 +1,12 @@
-name: Windows WGC / High-FPS Bug Report & Hardware Feedback (问题反馈与硬件实测)
-description: Report a bug or share hardware test results for Windows WGC/DXGI capture, high-FPS pacing, multi-GPU, HDR, or UAC (中英文均可).
+name: Windows WGC Bug Report & Hardware Feedback (问题反馈与硬件实测)
+description: Report a bug or share hardware test results for Windows WGC/DXGI capture, multi-GPU, HDR, or UAC (中英文均可).
 title: "[WGC-Fix] "
 labels: ["bug", "windows", "wgc-capture"]
 body:
   - type: markdown
     attributes:
       value: |
-        Report a bug or hardware test result for **Peylor Remote (`Peylor远程`) — RustDesk 1.5.4 Windows WGC / DXGI Zero-Copy & High-FPS**.
+        Report a bug or hardware test result for **RustDesk 1.5.4 Windows WGC Zero-Copy Build (Peylor Remote · V3.3.1)**.
 
         **中英文均可填写**（纯技术讨论或代码审阅请直接新建空白 Issue 或前往 Discussions）。
 

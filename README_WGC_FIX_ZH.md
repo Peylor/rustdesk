@@ -1,34 +1,27 @@
 <p align="center">
-  <img src="assets/logo/peylor-logo.svg" alt="Peylor Remote" width="160" /><br>
+  <img src="assets/logo/peylor-logo.svg" alt="Peylor Remote" width="64" /><br>
   <strong>中文</strong> | <a href="README_WGC_FIX.md">English</a> | <a href="DESIGN_NOTES.md">设计说明与取舍</a> | <a href="SECURITY.md">安全校验</a> | <a href="https://github.com/Peylor/rustdesk/releases">Releases 下载</a>
 </p>
 
-# Peylor远程 (`Peylor Remote`) — RustDesk 1.5.4 Windows WGC / DXGI 零拷贝与高帧率社区版本（V3.3.1）
+# RustDesk 1.5.4 Windows WGC 零拷贝社区构建（Peylor Remote · V3.3.1）
 
 [![Base](https://img.shields.io/badge/RustDesk-1.5.4%20%28244a2dc%29-blue?style=flat-square)](https://github.com/rustdesk/rustdesk/releases/tag/1.5.4)
 [![Release](https://img.shields.io/badge/Release-v1.5.4--wgc--v3.3.1-9B7BFF?style=flat-square)](https://github.com/Peylor/rustdesk/releases/tag/v1.5.4-wgc-v3.3.1)
 [![License](https://img.shields.io/badge/License-GNU%20AGPL--3.0-green?style=flat-square)](LICENCE)
-[![CRT](https://img.shields.io/badge/CRT-Static%20%2FMT%20%280%20Dynamic%29-brightgreen?style=flat-square)](#实测验收结果)
-[![ABI](https://img.shields.io/badge/DLL%20ABI%20Parity-345%2F345%20Exact-brightgreen?style=flat-square)](#实测验收结果)
-[![Deps](https://img.shields.io/badge/New%20Cargo%20Deps-0%20%28Lockfile%20Untouched%29-brightgreen?style=flat-square)](#从官方源码复现构建)
 
-**Peylor远程 (`Peylor Remote`)** 是基于官方 **[RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`)** 的独立非官方社区版本（修改日期 **2026-12-12**，**GNU AGPL-3.0**，见 [`LICENCE`](LICENCE)）。感谢上游团队与贡献者提供的跨平台基础。
+基于官方 **[RustDesk](https://github.com/rustdesk/rustdesk) `1.5.4` (`244a2dc`)** 的独立非官方社区构建（修改日期 **2026-12-12**，**GNU AGPL-3.0**，见 [`LICENCE`](LICENCE)）。感谢上游团队与贡献者提供的跨平台基础。为尊重上游商标、避免与官方版本混淆（遵循 **GNU AGPL-3.0 §7(e)**），预编译构建使用 **`Peylor Remote`（Peylor远程）** 标识；底层纯技术补丁（`0001..0011`）不含任何品牌改动，可按原版外观单独构建。
 
-本分支面向 **Windows `NT AUTHORITY\SYSTEM` 系统服务采帧（物理屏与虚拟屏均适用）与局域网高刷（120–500 Hz）**，保持三条硬约束：
-- **协议兼容**：不动 `hbb_common`，与官方 1.5.4 客户端及自建 `hbbs`/`hbbr` 在 5–120 FPS 直接互通（`> 120 FPS` 需双端均为本版本）。
-- **零新增依赖**：`Cargo.toml` / `Cargo.lock` 零改动，全部 WGC / D3D11 / IPC 逻辑直接调用 `System32` 原生系统库。
-- **提交解耦**：纯技术补丁（`0001..0011`）与可选外观/图标/禁更新（`0012..0014`）硬拆分，可按需单独摘取。
+本构建主要解决官方 1.5.4 在 **Windows `NT AUTHORITY\SYSTEM` 系统服务下的虚拟屏/物理屏采帧问题**（虚拟屏每 ~5 秒 `DXGI_ERROR_ACCESS_LOST` 断流与句柄增长、冷重启后掉出零拷贝硬编、Win10 WGC 卸载崩溃与 UAC 安全桌面回退循环），保持三条硬约束：
+- **协议兼容**：不改通信协议（不动 `hbb_common`），与官方 1.5.4 客户端及自建 `hbbs`/`hbbr` 直接互通。
+- **零新增依赖**：`Cargo.toml` / `Cargo.lock` 零改动，新增 Windows 采帧与高精度定时逻辑直接调用系统原生 API，不新增任何第三方依赖。
+- **提交解耦**：纯技术补丁（`0001..0011`）与可选外观/图标/禁更新（`0012..0014`）独立拆分，可按需单独摘取。
 
 工程取舍见 [`DESIGN_NOTES.md`](DESIGN_NOTES.md)，供应链校验见 [`SECURITY.md`](SECURITY.md)，商标声明与 SIL OFL-1.1 字体署名见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。
 
-> **技术交流与反馈**：涉及 WGC 采帧、共享显存零拷贝、冷重启 LUID、UAC 或高刷调优的讨论与硬件实测，直接发至本仓库 [Issues](https://github.com/Peylor/rustdesk/issues) 或 Discussions（中英文均可）。平时工作较忙，不会常看邮件和通知，有空会看并回复；未回复就是还没看邮箱。
+> **技术交流与反馈**：涉及 WGC 采帧、共享显存零拷贝、冷重启 LUID 或 UAC 的讨论与硬件实测，直接发至本仓库 [Issues](https://github.com/Peylor/rustdesk/issues) 或 Discussions（中英文均可）。平时工作较忙，不会常看邮件和通知，有空会看并回复；未回复就是还没看邮箱。
 
 > [!IMPORTANT]
-> **实测边界**
->
-> 实机验证覆盖**局域网单一 Windows 10 宿主机**（`Win10 Enterprise LTSC 2021 Build 19044.1288`、`RTX 2080 Ti` 驱动 `621.47`、`Ryzen 7 5700G Vega` WDDM `31.0.21925.1001`、`GameViewer Virtual Display Adapter 15.6.5.199` SDR——测试机原有虚拟屏，本软件对第三方虚拟屏驱动零引用、零依赖），另含一次跨公网 P2P 直连实测（HEVC 硬解，实测延迟约 5 ms，常规 60 FPS / 动态峰值 120–126 FPS，目标码率 3.75 Mbps，静态 0.08–2 Mbps）。
->
-> 通用公网/中继/高抖动无线、其他显卡与驱动、物理 HDR10 显示器及 Windows 11 未做系统化多环境测试；异常时可通过环境变量切回 `dxgi` 或退回官方 1.5.4。
+> **实测边界**：实机验证仅覆盖**单一局域网 Windows 10 宿主机**（`Win10 LTSC 2021 19044.1288`、`RTX 2080 Ti 621.47`、`Ryzen 7 5700G Vega`）及一次跨公网 P2P 直连观察（实测延迟约 5 ms，HEVC 硬解）。通用公网/中继/高抖动无线、其他显卡与驱动、物理 HDR10 及 Windows 11 未做系统化测试，详见下方[实测环境与范围声明](#实测环境与范围声明)与[已知限制](#已知限制)；异常时可通过环境变量切回 `dxgi` 或退回官方 1.5.4。
 
 ---
 
@@ -40,7 +33,7 @@
 | :--- | :--- | :--- | :--- |
 | **[方案 1 — 独立安装包（推荐）](#方案-1--独立安装包便携或全新安装)** | 本机新装、便携运行，或未装 Python 的官方 1.5.4 迁移 | `rustdesk-1.5.4-x86_64-wgc-fix.exe` | 核对 SHA256；直接运行为便携模式，界面内点**「安装」**注册 `SYSTEM` 服务。迁移官版需在本机备份配置并卸载官版后再安装。 |
 | **[方案 2 — 官方 1.5.4 安全热替换](#方案-2--官方-154-安全热替换需-64-位-python-38)** | 远程原子热替换（120 秒看门狗自动回滚），或仅替换 DLL 保留官方 Flutter 界面 | `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip` | 解压后在管理员 PowerShell 运行 `verify_release_bundle.ps1` 与 `deploy_librustdesk_safe.ps1`。 |
-| **[方案 3 — 从官方源码复现构建](#从官方源码复现构建)** | 安全审计、纯技术原版外观构建（仅 `0001..0011`）或 macOS 自编 | `patches/0001..0013`（Windows 相关 13 份）+ 分支 `0014`（仅 macOS 托盘）+ 可选 `hwcodec_v31_high_fps_presets.patch` | 基于官方 `1.5.4` (`244a2dc`) 打补丁、同步子模块、生成桥接并 `--locked --release` 编译测试。 |
+| **[方案 3 — 从官方源码复现构建](#从官方源码复现构建)** | 安全审计、纯技术原版外观构建（仅 `0001..0011`）或 macOS 自编 | `bundle.zip` 内的 `patches/0001..0013`（Windows 相关 13 份）+ 分支 `0014`（仅 macOS 托盘）+ 可选 `hwcodec_v31_high_fps_presets.patch` | 基于官方 `1.5.4` (`244a2dc`) 打补丁、同步子模块、生成桥接并 `--locked --release` 编译测试。 |
 
 ### 方案 1 — 独立安装包（便携或全新安装）
 
@@ -53,13 +46,13 @@
 
 *本机操作直接用方案 1 即可，无需 Python；方案 2 用于远程热替换（支持 120 秒看门狗自动回滚），或仅替换 `librustdesk.dll` 保留官方 Flutter 主界面。*
 
-解压 `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip`（29 项交付物 + `SHA256SUMS.txt` = 30 个纯 ASCII 路径文件），在解压目录内以**管理员身份**运行 PowerShell（`verify_release_bundle.ps1` 零外部依赖；`deploy_librustdesk_safe.ps1` 需要 `PATH` 中有 64 位 Python >= 3.8）：
+解压 `rustdesk-1.5.4-x86_64-wgc-fix-v3.3.1-bundle.zip`（32 项交付物 + `SHA256SUMS.txt` = 33 个纯 ASCII 路径文件），在解压目录内以**管理员身份**运行 PowerShell（`verify_release_bundle.ps1` 零外部依赖；`deploy_librustdesk_safe.ps1` 需要 `PATH` 中有 64 位 Python >= 3.8）：
 
 ```powershell
 # 1. 离线完整性校验（内置 PowerShell 5.1，零外部依赖）
 powershell -ExecutionPolicy Bypass -File .\scripts\verify_release_bundle.ps1 -BundleDir . -RequireNoExtraFiles
 
-# 2A. 双文件热替换（WGC + 500 FPS UI + 250 Hz 相对鼠标 + Peylor 主题 + 禁用自动更新）
+# 2A. 双文件热替换（librustdesk.dll + data/app.so，含 WGC 后端与可选暗色界面/禁更新）
 #     切换期间服务重启会断开数秒；重连后 120 秒内执行终端打印的 Set-Content 确认命令，
 #     超时看门狗自动回滚双文件。原文件 .bak.<时间戳> 备份位于 %ProgramData%\rustdesk-deploy\
 powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
@@ -73,19 +66,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
     -ConfirmTimeoutSec 120
 ```
 
-### 开启 > 120 FPS
-
-1. **双端均需运行 Peylor Remote**（官方未打补丁的 1.5.4 服务端会静默忽略 `> 120` 帧率请求；实际帧率取决于双方显卡编解码余量、显示器刷新率与网络带宽；当前系统化实测覆盖双端 Windows 10）。
-2. 连接后在顶部工具栏打开 **「显示设置」→「画质」→「自定义」**（英文：**Display Settings → Image Quality → Custom**），勾选 **`帧率 ☑ 更多`** 并设定目标帧率（5–500 FPS，1 FPS 步进；默认保持上游 5–120 FPS 与慢启动保护）。
-3. **勾选 `码率 ☑ 更多` 并在局域网下调至 300%–600%**（RustDesk 基础码率按分辨率而非帧率计算）。
-
 ---
 
 ## 架构与核心改动
 
 分支含 **14 个代码提交**（另有仓库文档与模板提交），`Cargo.toml` / `Cargo.lock` 零改动，纯技术修复与可选界面改动严格分层：
 
-### 1. 纯技术补丁集（`0001..0011`，`328dff3..e883cac`）
+### 1. 纯技术补丁集（`0001..0011`，`328dff3..e883cac0`）
 
 - **双模式零依赖 WGC（`0001..0004`）**：解决虚拟屏每 ~5 秒 `DXGI_ERROR_ACCESS_LOST` 断流与约 2:1 句柄增长（[rustdesk#17169](https://github.com/rustdesk/rustdesk/discussions/17169)），并修复上游 DXGI `release_frame()` 释放顺序与多显卡空适配器枚举。
   - **模式 1（便携 / 交互会话）**：进程内调用 `Windows.Graphics.Capture` 并即时释放帧。
@@ -102,6 +89,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
   - 默认保留 5–120 FPS 与慢启动保护；会话内 **`帧率 ☑ 更多`** 解锁 5–500 FPS（2.00 ms/帧为 1 ms 整数 PTS 时间基留出约 1 ms 余量，配 1 ms 单调 PTS 递增保护与可选局域网变量 `RUSTDESK_FPS_PACER_MODE=direct`）。
   - 客户端 `fps_calculate` 改用微秒精度（`>= 250 ms` / `<= 120` 帧）、按 `min(custom_fps, min_decode_fps) / 60`（钳位 `1..=8`）动态缩放 `queue_burst_slack`、满队 `force_push` `refresh_video` 加 2 秒冷却；相对鼠标升级为串行化 4 ms（250 Hz）带 250 ms 抗时间跳变归中保护；静默 1 Hz 无用 VRAM 轮询日志、保留便携模式 `>= 8 ms` 的 GDI 轮询间隔下限，并补全 Linux DRM `u8::MAX` 显式钳位。
 
+#### 开启 > 120 FPS（可选局域网功能）
+
+1. **双端均需运行 Peylor Remote**（官方未打补丁的 1.5.4 服务端会静默忽略 `> 120` 帧率请求；实际帧率取决于双方显卡编解码余量、显示器刷新率与网络带宽；当前系统化实测覆盖双端 Windows 10）。
+2. 连接后在顶部工具栏打开 **「显示设置」→「画质」→「自定义」**（英文：**Display Settings → Image Quality → Custom**），勾选 **`帧率 ☑ 更多`** 并设定目标帧率（5–500 FPS，1 FPS 步进；默认保持上游 5–120 FPS 与慢启动保护）。
+3. **勾选 `码率 ☑ 更多` 并在局域网下调至 300%–600%**（RustDesk 基础码率按分辨率而非帧率计算）。
+
+<p align="center">
+  <img src="assets/screenshots/peylor-custom-fps-500-dark.png" alt="自定义画质 5-500 FPS 设置弹窗" width="520" />
+</p>
+
 ### 2. 可选 Peylor Remote 主题、图标与禁用自动更新（`0012..0014`，`52ce9d8..8376469`）
 
 位于 `0011` 之后（`0014` `8376469` 仅调整 macOS 菜单栏托盘图标，对 Windows 产物无影响，故 Windows `bundle.zip` 仅打包 `0001..0013` 共 13 份补丁）：
@@ -109,6 +106,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
 - 黑白手写体图标（使用 `Pinyon Script` 排版）替换 Windows / macOS / Linux 原蓝图标（`0014` 统一 macOS 菜单栏黑白徽章；主图标 `assets/logo/peylor-logo.{png,ico,svg}` 随包附带，仓库 `assets/logo/` 另存 4 套 SIL OFL-1.1 归档方案）。
 - 居中「关于」页保留上游 RustDesk GNU AGPL-3.0 版权署名、2026-12-12 修改日期与协议链接，静态文字图形以纯代码矢量轮廓绘制（零字体文件打包，署名见 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)）。
 - 在 Rust 与 Flutter 两端禁用上游自动更新检查与低版本升级提示，避免静默或误操作覆盖回原版（保留首次「安装」按钮及底层 `APP_NAME = "RustDesk"` 配置布局；安全更新责任见 [`SECURITY.md`](SECURITY.md)）。
+
+<p align="center">
+  <img src="assets/screenshots/peylor-home-dark.png" alt="Peylor Remote 暗色主界面" width="680" />
+</p>
 
 ---
 
@@ -179,14 +180,14 @@ cd rustdesk
 git checkout 244a2dc  # 官方 1.5.4 标签
 git submodule update --init --recursive
 
-# 1. 纯技术补丁集（0001..0011 — 无品牌/外观改动）
-git am /path/to/patches/0001-*.patch /path/to/patches/0002-*.patch /path/to/patches/0003-*.patch \
-       /path/to/patches/0004-*.patch /path/to/patches/0005-*.patch /path/to/patches/0006-*.patch \
-       /path/to/patches/0007-*.patch /path/to/patches/0008-*.patch /path/to/patches/0009-*.patch \
-       /path/to/patches/0010-*.patch /path/to/patches/0011-*.patch
+# 1. 纯技术补丁集（0001..0011，来自 bundle.zip 解压目录内的 patches/ — 无品牌/外观改动）
+git am /path/to/bundle/patches/0001-*.patch /path/to/bundle/patches/0002-*.patch /path/to/bundle/patches/0003-*.patch \
+       /path/to/bundle/patches/0004-*.patch /path/to/bundle/patches/0005-*.patch /path/to/bundle/patches/0006-*.patch \
+       /path/to/bundle/patches/0007-*.patch /path/to/bundle/patches/0008-*.patch /path/to/bundle/patches/0009-*.patch \
+       /path/to/bundle/patches/0010-*.patch /path/to/bundle/patches/0011-*.patch
 
 # 2. 可选：Peylor Remote 主题、黑白图标、「关于」页与禁用上游自动更新（0012..0013）
-git am /path/to/patches/0012-*.patch /path/to/patches/0013-*.patch
+git am /path/to/bundle/patches/0012-*.patch /path/to/bundle/patches/0013-*.patch
 # macOS 自编可另从 feat/wgc-dxgi-fix-1.5.4 cherry-pick 0014 (8376469) 统一菜单栏托盘徽章。
 
 # 3. 源码自编可选（预编译成品已内嵌）：先 `cargo fetch --locked`，再在 $CARGO_HOME/git/checkouts/hwcodec-*/<rev>/
@@ -223,7 +224,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\check_rustdesk_wgc_health.ps1
     -SampleSeconds 30 `
     -ExpectedDllSha256 "c650714406ef86610c5a7eeda5f85dbb59f1ba868524e39300690bcacd5864b3"
 
-# 停用 WGC 切回 DXGI（管理员 PowerShell；重启服务会短暂断联；便携模式彻底退出重开 .exe 即可）
+# 停用 WGC 切回 DXGI（管理员 PowerShell；重启服务会短暂断联；便携模式完全退出重开 .exe 即可）
 [Environment]::SetEnvironmentVariable("RUSTDESK_WIN_CAPTURE_BACKEND", "dxgi", "Machine")
 Restart-Service RustDesk
 
