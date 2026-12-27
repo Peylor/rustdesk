@@ -159,6 +159,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\deploy_librustdesk_safe.ps1 `
 
 - 全部补丁对 `GameViewer`（如 UU 远程附带的虚拟屏驱动）及任何第三方虚拟屏驱动零引用；WGC 仅以 `LOAD_LIBRARY_SEARCH_SYSTEM32` 加载 `C:\Windows\System32` 原生系统库，直接采集任意活跃 `HMONITOR`（异常时回退 DXGI / GDI）。
 - 测试机列出该驱动，仅因该机原本已挂有该 4K 144 Hz 虚拟屏（上游 `#17169` 的 ~5 秒 `ACCESS_LOST` 问题复现于此；RustDesk 仅在 0 活跃显示器时才挂载自带 60 Hz `Amyuni` 虚拟屏）。
+- **无头主机与虚拟屏说明**：本版本不内置或捆绑任何第三方虚拟显示驱动。有物理显示器时直接使用；无头主机日常 60 Hz 远控直接沿用官方 RustDesk 1.5.4 自带的 `Amyuni` 虚拟屏；如需无头跑 **120 / 144 Hz** 等高刷，可插物理 HDMI/DP 显卡欺骗器，或按需自行安装开源虚拟屏驱动（如 [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)；在 Windows 10 的 IddCx 1.5 环境下建议选用 [`24.12.24`](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/24.12.24)）。挂起任意活跃显示器后，本版本会自动接管高刷采帧。
 - 除双模式 WGC 外，DXGI `release_frame()` 与多卡枚举修复、冷重启 `AdapterLuid` 自愈、UAC 防循环、单调定速、硬编切换及 250 Hz 相对鼠标均不绑定特定显示器。
 
 ### 3. 为什么沿用底层 `APP_NAME`（`"RustDesk"`）并禁用自动更新？为何无预编译 macOS `.dmg`？
